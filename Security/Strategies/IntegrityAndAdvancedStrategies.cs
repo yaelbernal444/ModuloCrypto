@@ -460,9 +460,19 @@ public sealed class HmacSha256Strategy : ICryptoStrategy
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
-        byte[] key = string.IsNullOrWhiteSpace(optionalPassphrase)
-            ? RandomNumberGenerator.GetBytes(32)
-            : SHA256.HashData(Encoding.UTF8.GetBytes(optionalPassphrase));
+        byte[] key;
+        if (string.IsNullOrWhiteSpace(optionalPassphrase))
+        {
+            key = RandomNumberGenerator.GetBytes(32);
+        }
+        else if (KeyInputParser.TryDecodeBase64Strict(optionalPassphrase.Trim(), out byte[] rawB64) && rawB64.Length >= 32)
+        {
+            key = rawB64;
+        }
+        else
+        {
+            key = SHA256.HashData(Encoding.UTF8.GetBytes(optionalPassphrase));
+        }
 
         using var hmac = new HMACSHA256(key);
         byte[] mac = hmac.ComputeHash(plainBytes);
@@ -492,6 +502,10 @@ public sealed class HmacSha256Strategy : ICryptoStrategy
         var candidateKeys = KeyInputParser.BuildKeyCandidates(secretKeyBase64);
         if (candidateKeys.Count == 0)
             throw new CryptographicException("Llave secreta HMAC vacía o con formato inválido.");
+
+        byte[] derivedUtf8Sha256 = SHA256.HashData(Encoding.UTF8.GetBytes(secretKeyBase64.Trim()));
+        if (!candidateKeys.Any(k => k.AsSpan().SequenceEqual(derivedUtf8Sha256)))
+            candidateKeys.Add(derivedUtf8Sha256);
 
         string? macHex = null;
         string? layout = null;

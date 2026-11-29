@@ -39,6 +39,12 @@ public partial class FormDashboard
     // Ajustes
     private Label _lblSettingsDbStats = null!;
     private TextBox _txtSettingsCertInfo = null!;
+    private Label _lblTelegramStatus = null!;
+    private Label _lblTelegramPairing = null!;
+    private TextBox _txtTelegramToken = null!;
+    private NeonButton _btnToggleTelegramBot = null!;
+    private CheckBox _chkTelegramSendContent = null!;
+    private bool _suppressTelegramToggleEvent;
 
     /// <summary>
     /// Crea el recuadro de IP Activa exclusivamente para la vista Red de Nodos.
@@ -322,7 +328,7 @@ public partial class FormDashboard
 
         var btnReject = new NeonButton { Text = "✕ Rechazar", Variant = NeonButtonVariant.Danger, Margin = new Padding(0, 2, 8, 2) };
         btnReject.FitToText(minWidth: 105, height: 36);
-        btnReject.Click += (_, _) => HandleUpdateSolicitudEstado("Rechazada");
+        btnReject.Click += async (_, _) => await HandleUpdateSolicitudEstadoAsync("Rechazada");
 
         var btnForward = new NeonButton
         {
@@ -634,15 +640,24 @@ public partial class FormDashboard
         }
     }
 
-    private void HandleUpdateSolicitudEstado(string nuevoEstado)
+    private async Task HandleUpdateSolicitudEstadoAsync(string nuevoEstado)
     {
         if (_gridSolicitudes.SelectedRows.Count == 0) return;
         int id = Convert.ToInt32(_gridSolicitudes.SelectedRows[0].Cells["Id"].Value);
-        using var db = new AppDbContext();
-        var sol = db.SolicitudesEntrantes.Find(id);
-        if (sol == null) return;
-        sol.Estado = nuevoEstado;
-        db.SaveChanges();
+
+        if (string.Equals(nuevoEstado, "Rechazada", StringComparison.OrdinalIgnoreCase))
+        {
+            await PacketWorkflowService.RejectSolicitudAsync(id, triggeredBy: "PC");
+        }
+        else
+        {
+            using var db = new AppDbContext();
+            var sol = db.SolicitudesEntrantes.Find(id);
+            if (sol == null) return;
+            sol.Estado = nuevoEstado;
+            db.SaveChanges();
+        }
+
         RefreshSolicitudesGrid();
         RefreshPendingSolicitudesBadge();
     }
@@ -652,562 +667,212 @@ public partial class FormDashboard
         if (_gridSolicitudes.SelectedRows.Count == 0) return;
         int id = Convert.ToInt32(_gridSolicitudes.SelectedRows[0].Cells["Id"].Value);
 
-        using var db = new AppDbContext();
-        var sol = db.SolicitudesEntrantes.Find(id);
-        if (sol == null)
+        var initialRes = await PacketWorkflowService.AcceptAndDecryptSolicitudAsync(
+            id,
+            manualSecretInput: null,
+            allowRemoteInverse: true,
+            triggeredBy: "PC");
+
+        if (initialRes.Status == AcceptWorkflowStatus.Decrypted)
         {
+            RefreshSolicitudesGrid();
+            RefreshPendingSolicitudesBadge();
+            RefreshConsultasGrid();
+            SwitchView("dashboard");
+            return;
+        }
+
+        if (initialRes.Status == AcceptWorkflowStatus.MissingZip)
+        {
+            var sol = initialRes.Solicitud;
+            var action = HologramDialog.ShowQuestion(this,
+                $"{initialRes.Message}\n" +
+                $"Ruta esperada: {sol?.RutaZipTemporal ?? "---"}\n\n" +
+                $"• Pulsa [Sí] para ELIMINAR esta solicitud huérfana de SolicitudesEntrantes.\n" +
+                $"• Pulsa [No] para marcarla como 'Rechazada'.\n" +
+                $"• Pulsa [Cancelar] para conservarla sin cambios.",
+                "Archivo .ZIP Temporal No Encontrado",
+                includeCancel: true,
+                iconType: HologramDialogType.Warning);
+
+            if (action == DialogResult.Yes)
+            {
+                using var dbDel = new AppDbContext();
+                var toRemove = dbDel.SolicitudesEntrantes.Find(id);
+                if (toRemove != null)
+                {
+                    dbDel.SolicitudesEntrantes.Remove(toRemove);
+                    dbDel.SaveChanges();
+                }
+            }
+            else if (action == DialogResult.No)
+            {
+                await PacketWorkflowService.RejectSolicitudAsync(id, triggeredBy: "PC");
+            }
+
             RefreshSolicitudesGrid();
             RefreshPendingSolicitudesBadge();
             return;
         }
 
-        // Si el archivo .zip temporal ya no existe en disco, intentar repararlo desde IncomingPacketsDirectory
-        if (string.IsNullOrWhiteSpace(sol.RutaZipTemporal) || !File.Exists(sol.RutaZipTemporal))
+        if (initialRes.Status != AcceptWorkflowStatus.NeedsSecretKey)
         {
-            string fileName = Path.GetFileName(sol.RutaZipTemporal ?? sol.NombreZip ?? "");
-            string candidate = !string.IsNullOrWhiteSpace(fileName)
-                ? Path.Combine(AppDbContext.IncomingPacketsDirectory, fileName)
-                : string.Empty;
+            HologramDialog.ShowError(this, initialRes.Message, "Error al Procesar Solicitud");
+            RefreshSolicitudesGrid();
+            RefreshPendingSolicitudesBadge();
+            return;
+        }
 
-            if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
+        string algCode = initialRes.AlgorithmCode;
+        bool naturallySecretless =
+            algCode is "HASHSHA" or "RSA" or "ECC" or "DIFFIEHELLMAN" or "DIGITALSIG" or "QUANTUMPQC" or "LAGRANGESHAMIR" or "MILLERRABIN" ||
+            (initialRes.PeerAlgorithmProfile?.RequiresSecretOnInverse == false &&
+             initialRes.PeerAlgorithmProfile.ResolveSecretFieldNames().Count == 0);
+
+        if (naturallySecretless)
+        {
+            string ownerLabel = initialRes.ResponsiblePeer?.NodeId ?? initialRes.ProducerNode;
+            var choice = HologramDialog.ShowQuestion(this,
+                $"{initialRes.Message}\n\n" +
+                $"• Pulsa [Sí] para intentar ingresar una llave o secreto manual en LOCAL.\n" +
+                $"• Pulsa [No] para GUARDAR el paquete cifrado en Consultas como 'Recibido'.\n" +
+                $"• Pulsa [Cancelar] para mantener la solicitud en 'Pendiente'.",
+                $"Descifrado Remoto — {ownerLabel}",
+                includeCancel: true,
+                iconType: HologramDialogType.Warning);
+
+            if (choice == DialogResult.Cancel) return;
+            if (choice == DialogResult.No)
             {
-                sol.RutaZipTemporal = candidate;
-                db.SaveChanges();
+                await PersistFailedAttemptAsReceivedAsync(id, initialRes, string.Empty);
+                return;
             }
-            else
+
+            string? manualAsym = PromptExternalPassphraseModal(
+                algCode, initialRes.ProducerNode, initialRes.SourceNode, initialRes.SignatureValid);
+            if (manualAsym == null) return;
+
+            var asymRes = await PacketWorkflowService.AcceptAndDecryptSolicitudAsync(
+                id,
+                manualSecretInput: manualAsym,
+                allowRemoteInverse: false,
+                triggeredBy: "PC",
+                skipAutoKeyLookup: true);
+
+            if (asymRes.Status == AcceptWorkflowStatus.Decrypted)
             {
-                var action = HologramDialog.ShowQuestion(this,
-                    $"No se encontró en disco el archivo .zip temporal de la solicitud #{sol.Id} ({sol.NombreZip} de {sol.NodoOrigen}):\n" +
-                    $"Ruta esperada: {sol.RutaZipTemporal}\n\n" +
-                    $"• Pulsa [Sí] para ELIMINAR esta solicitud huérfana de SolicitudesEntrantes.\n" +
-                    $"• Pulsa [No] para marcarla como 'Rechazada'.\n" +
-                    $"• Pulsa [Cancelar] para conservarla sin cambios.",
-                    "Archivo .ZIP Temporal No Encontrado",
-                    includeCancel: true,
-                    iconType: HologramDialogType.Warning);
+                SwitchView("dashboard");
+                return;
+            }
 
-                if (action == DialogResult.Yes)
-                {
-                    db.SolicitudesEntrantes.Remove(sol);
-                    db.SaveChanges();
-                }
-                else if (action == DialogResult.No)
-                {
-                    sol.Estado = "Rechazada";
-                    db.SaveChanges();
-                }
+            await HandleWorkflowFailureWithRetryAsync(id, asymRes, manualAsym, null);
+            return;
+        }
 
-                RefreshSolicitudesGrid();
-                RefreshPendingSolicitudesBadge();
+        var modalRes = PromptV2SecretsModal(
+            algCode,
+            operation: "inverse",
+            producerNode: initialRes.ProducerNode,
+            sourceNode: initialRes.SourceNode,
+            sigValid: initialRes.SignatureValid,
+            profile: initialRes.PeerAlgorithmProfile,
+            pubParams: initialRes.PublicParameters,
+            targetPeer: initialRes.ResponsiblePeer);
+
+        if (modalRes == null)
+            return;
+
+        if (modalRes.RequestDirectRemote)
+        {
+            var directRes = await PacketWorkflowService.AcceptAndDecryptSolicitudAsync(
+                id,
+                manualSecretInput: null,
+                allowRemoteInverse: true,
+                triggeredBy: "PC",
+                forceUnconfirmedRemote: true,
+                modalOptionsOverride: modalRes.Options,
+                skipAutoKeyLookup: false,
+                forceDirectRemote: true);
+
+            if (directRes.Status == AcceptWorkflowStatus.Decrypted)
+            {
+                SwitchView("dashboard");
+                return;
+            }
+
+            string failNode = initialRes.ResponsiblePeer?.NodeId ?? initialRes.ProducerNode;
+            HologramDialog.ShowError(this,
+                $"El nodo {failNode} no devolvió el descifrado ni la llave directa para {initialRes.PacketId} ({algCode}):\n{directRes.Message}\n\n" +
+                $"La solicitud permanece intacta; vuelve a intentar ingresando la clave o guárdala en Consultas.",
+                $"Descifrado Directo — {failNode}");
+            return;
+        }
+
+        var execRes = await PacketWorkflowService.AcceptAndDecryptSolicitudAsync(
+            id,
+            manualSecretInput: modalRes.LocalSecretKeyString,
+            allowRemoteInverse: true,
+            triggeredBy: "PC",
+            forceUnconfirmedRemote: false,
+            modalOptionsOverride: modalRes.Options,
+            skipAutoKeyLookup: true);
+
+        if (execRes.Status == AcceptWorkflowStatus.Decrypted)
+        {
+            SwitchView("dashboard");
+            return;
+        }
+
+        if (execRes.PeerNeedsTofuConfirmation && execRes.ResponsiblePeer != null)
+        {
+            var confirmTofu = HologramDialog.ShowQuestion(this,
+                $"El nodo dueño {execRes.ResponsiblePeer.NodeId} ({execRes.ResponsiblePeer.BaseUrl}) está Online pero su huella X.509 aún está 'Pendiente Confirmar':\n{execRes.ResponsiblePeer.CertThumbprint}\n\n" +
+                $"• [Sí] Fijar huella TOFU y delegar descifrado sellado CC-ENV-1 a {execRes.ResponsiblePeer.NodeId}\n" +
+                $"• [No] Descifrar en LOCAL sin enviar al nodo remoto",
+                $"Confirmar TOFU para Descifrado Remoto — {execRes.ResponsiblePeer.NodeId}",
+                includeCancel: false);
+
+            bool useRemote = confirmTofu == DialogResult.Yes;
+            if (useRemote)
+            {
+                V2NetworkClient.ConfirmPeerTofu(execRes.ResponsiblePeer);
+                RefreshNetworkGrid();
+            }
+
+            execRes = await PacketWorkflowService.AcceptAndDecryptSolicitudAsync(
+                id,
+                manualSecretInput: modalRes.LocalSecretKeyString,
+                allowRemoteInverse: useRemote,
+                triggeredBy: "PC",
+                forceUnconfirmedRemote: useRemote,
+                modalOptionsOverride: modalRes.Options,
+                skipAutoKeyLookup: true);
+
+            if (execRes.Status == AcceptWorkflowStatus.Decrypted)
+            {
+                SwitchView("dashboard");
                 return;
             }
         }
 
-        if (NodeRuntimeState.IsV2)
-        {
-            await AcceptAndDecryptSolicitudV2Async(db, sol);
-        }
-        else
-        {
-            await AcceptAndDecryptSolicitudV1Async(db, sol);
-        }
+        await HandleWorkflowFailureWithRetryAsync(id, execRes, modalRes.LocalSecretKeyString, modalRes.Options);
     }
 
-    private async Task AcceptAndDecryptSolicitudV2Async(AppDbContext db, SolicitudEntrante sol)
+    private async Task HandleWorkflowFailureWithRetryAsync(
+        int solicitudId,
+        AcceptWorkflowResult currentRes,
+        string currentKeyAttempt,
+        Dictionary<string, string>? modalOptions)
     {
-        try
+        var activeRes = currentRes;
+        string activeKey = currentKeyAttempt;
+        var activeOptions = modalOptions;
+
+        while (activeRes.Status != AcceptWorkflowStatus.Decrypted)
         {
-            var parsed = V2PacketZipService.ReadPacketZip(sol.RutaZipTemporal, enforceStrictSignature: true);
-            string algCode = parsed.Manifest.AlgorithmCode.Trim().ToUpperInvariant();
-            var pubParams = parsed.Manifest.PublicParameters;
-            string pubJson = JsonSerializer.Serialize(pubParams);
-
-            var hops = new List<string> { parsed.Manifest.ProducerNode };
-            if (!hops.Contains(parsed.Manifest.SourceNode))
-                hops.Add(parsed.Manifest.SourceNode);
-            if (!hops.Contains(NodeRuntimeState.CurrentNodeId))
-                hops.Add(NodeRuntimeState.CurrentNodeId);
-
-            bool isV3Local = pubParams.TryGetValue("mode", out var modeStr) &&
-                             string.Equals(modeStr.Trim(), "v3-local", StringComparison.OrdinalIgnoreCase);
-
-            string? lookupKeyId = !string.IsNullOrWhiteSpace(parsed.Manifest.KeyRef?.KeyId)
-                ? parsed.Manifest.KeyRef.KeyId.Trim()
-                : (pubParams.TryGetValue("keyId", out var pubKid) && !string.IsNullOrWhiteSpace(pubKid)
-                    ? pubKid.Trim()
-                    : null);
-            string keyRefDisplay = lookupKeyId ?? $"owner={parsed.Manifest.ProducerNode}";
-
-            // Caso 1: Nuestro nodo tiene registro/llave guardada localmente
-            var localMatch = db.RegistrosCifrados.FirstOrDefault(r =>
-                (lookupKeyId != null && r.PacketId == lookupKeyId) || r.PacketId == parsed.Manifest.PacketId);
-
-            if (localMatch != null && !string.IsNullOrWhiteSpace(localMatch.LlaveSecretaBase64))
-            {
-                string secretKey = localMatch.LlaveSecretaBase64;
-                if (string.IsNullOrWhiteSpace(pubJson) || pubJson == "{}")
-                    pubJson = localMatch.ParametrosPublicosJson;
-
-                FinalizeAcceptedSolicitud(
-                    db, sol, parsed.Manifest.PacketId, parsed.Manifest.OriginalFileName,
-                    parsed.Manifest.OriginalExtension, parsed.PayloadBytes, algCode, pubJson,
-                    secretKey, keyRefDisplay, parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64,
-                    hops, parsed.SignatureValid && parsed.IntegrityValid, hasSignature: true,
-                    requestId: parsed.Manifest.RequestId);
-                return;
-            }
-
-            // Resolver nodo responsable real (v3-local -> producerNode; v2.0 -> KeyRef.OwnerNode / peer que anuncia algCode / producerNode / Tabla 4.1)
-            string? preferredOwner = isV3Local
-                ? parsed.Manifest.ProducerNode
-                : (!string.IsNullOrWhiteSpace(parsed.Manifest.KeyRef?.OwnerNode)
-                    ? parsed.Manifest.KeyRef.OwnerNode
-                    : parsed.Manifest.ProducerNode);
-
-            var ownerPeer = ResolveBestPeerForAlgorithm(algCode, preferredOwner, forceProducerFirst: isV3Local);
-            if (ownerPeer != null && !ownerPeer.HasThumbprintMismatch &&
-                (!ownerPeer.IsOnline || string.IsNullOrWhiteSpace(ownerPeer.CertificatePem)))
-            {
-                await V2NetworkClient.PingNodeAsync(ownerPeer, customTimeoutMs: 1100);
-            }
-
-            bool ownerAvailable = ownerPeer != null && ownerPeer.IsOnline && !ownerPeer.HasThumbprintMismatch;
-            V2AlgorithmProfileDto? profile = ownerAvailable
-                ? await V2NetworkClient.GetOrFetchPeerAlgorithmProfileAsync(ownerPeer!, algCode, 1200)
-                : null;
-
-            bool isNaturallySecretlessOnInverse =
-                algCode is "HASHSHA" or "RSA" or "ECC" or "DIFFIEHELLMAN" or "DIGITALSIG" or "QUANTUMPQC" or "LAGRANGESHAMIR" or "MILLERRABIN" ||
-                (profile?.RequiresSecretOnInverse == false && (profile.ResolveSecretFieldNames().Count == 0));
-
-            async Task<(bool Ok, byte[]? PlainBytes, V2ParsedZipPacket? ResultZip, string Err)> TryDirectRemoteInverseAndDecryptEndpointAsync(
-                PeerNode? targetPeer,
-                Dictionary<string, string>? explicitOptions = null)
-            {
-                string lastRemoteErr = "Nodo responsable no disponible.";
-                if (targetPeer != null && targetPeer.IsOnline && !targetPeer.HasThumbprintMismatch)
-                {
-                    var (_, defaultOpts) = BuildV2SecretsAndOptionsFromInput(algCode, null, pubParams);
-                    var optsToSend = explicitOptions ?? defaultOpts;
-
-                    var (invOk, plainRemote, resZip, invErr) = await V2NetworkClient.CallRemoteInverseAsync(
-                        targetPeer,
-                        algCode,
-                        parsed.Manifest.PacketId,
-                        parsed.PayloadBytes,
-                        pubParams,
-                        keyId: lookupKeyId,
-                        options: optsToSend);
-
-                    if (invOk && plainRemote != null)
-                        return (true, plainRemote, resZip, "OK");
-
-                    // Respaldo: si el peer esperaba el paquete .zip completo en el campo 'package' (ej. algunos nodos v3)
-                    if (File.Exists(sol.RutaZipTemporal) &&
-                        invErr.Contains("package", StringComparison.OrdinalIgnoreCase))
-                    {
-                        byte[] zipBytes = await File.ReadAllBytesAsync(sol.RutaZipTemporal);
-                        var (zipInvOk, zipPlain, zipRes, zipErr) = await V2NetworkClient.CallRemoteInverseAsync(
-                            targetPeer,
-                            algCode,
-                            parsed.Manifest.PacketId,
-                            zipBytes,
-                            pubParams,
-                            keyId: lookupKeyId,
-                            options: optsToSend);
-                        if (zipInvOk && zipPlain != null)
-                            return (true, zipPlain, zipRes, "OK");
-                        invErr = zipErr;
-                    }
-
-                    lastRemoteErr = invErr;
-                }
-
-                // Respaldo automático GET /api/crypto/decrypt/{packetId} para emisores compatibles
-                var fallbackUrls = new List<string>();
-                if (targetPeer != null)
-                    fallbackUrls.Add($"{targetPeer.BaseUrl.TrimEnd('/')}/api/crypto/decrypt/{parsed.Manifest.PacketId}");
-                if (!string.IsNullOrWhiteSpace(sol.IpOrigen) && System.Net.IPAddress.TryParse(sol.IpOrigen, out _))
-                {
-                    var srcPeer = NodeRuntimeState.NetworkPeers.FirstOrDefault(p =>
-                        string.Equals(p.NodeId, sol.NodoOrigen, StringComparison.OrdinalIgnoreCase));
-                    int srcPort = srcPeer?.Port ?? 5000;
-                    fallbackUrls.Add($"http://{sol.IpOrigen}:{srcPort}/api/crypto/decrypt/{parsed.Manifest.PacketId}");
-                }
-
-                foreach (string keyUrl in fallbackUrls.Distinct(StringComparer.OrdinalIgnoreCase))
-                {
-                    var remoteKey = await V1NetworkClient.RequestRemoteKeyAsync(keyUrl);
-                    if (remoteKey.Success && !string.IsNullOrWhiteSpace(remoteKey.LlaveSecretaBase64))
-                    {
-                        try
-                        {
-                            string effPub = !string.IsNullOrWhiteSpace(pubJson) && pubJson != "{}"
-                                ? pubJson
-                                : remoteKey.ParametrosPublicosJson;
-                            var decCtx = new DecryptionContext(
-                                PacketId: parsed.Manifest.PacketId,
-                                RequestId: parsed.Manifest.RequestId,
-                                OriginalFileName: parsed.Manifest.OriginalFileName,
-                                OriginalExtension: parsed.Manifest.OriginalExtension);
-                            var decRes = CryptoCatalog.GetStrategy(algCode).Decrypt(parsed.PayloadBytes, remoteKey.LlaveSecretaBase64, effPub, decCtx);
-                            return (true, decRes.OutputBytes, null, "OK");
-                        }
-                        catch (Exception localDecEx)
-                        {
-                            lastRemoteErr = $"Llave recuperada desde {keyUrl}, pero falló al descifrar: {localDecEx.Message}";
-                        }
-                    }
-                }
-
-                return (false, null, null, lastRemoteErr);
-            }
-
-            // PRIORIDAD 1: Sin secreto del usuario o con keyId explícito (manifest.keyRef.keyId o publicParameters["keyId"] / v3-local)
-            if (isNaturallySecretlessOnInverse || !string.IsNullOrWhiteSpace(lookupKeyId))
-            {
-                var (autoOk, autoPlain, autoResZip, autoErr) = await TryDirectRemoteInverseAndDecryptEndpointAsync(ownerPeer);
-                if (autoOk && autoPlain != null)
-                {
-                    FinalizeAcceptedSolicitud(
-                        db, sol, parsed.Manifest.PacketId, parsed.Manifest.OriginalFileName,
-                        parsed.Manifest.OriginalExtension, parsed.PayloadBytes, algCode, pubJson,
-                        string.Empty,
-                        lookupKeyId != null && ownerPeer != null
-                            ? $"keyRef://{ownerPeer.NodeId}/{lookupKeyId}"
-                            : (ownerPeer != null ? $"remote://{ownerPeer.NodeId}/{parsed.Manifest.PacketId}" : keyRefDisplay),
-                        parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64,
-                        hops, parsed.SignatureValid && parsed.IntegrityValid, hasSignature: true,
-                        preDecryptedBytes: autoPlain,
-                        requestId: parsed.Manifest.RequestId,
-                        remoteVerification: autoResZip?.Manifest.Verification);
-                    return;
-                }
-
-                if (algCode == "HASHSHA")
-                {
-                    FinalizeAcceptedSolicitud(
-                        db, sol, parsed.Manifest.PacketId, parsed.Manifest.OriginalFileName,
-                        parsed.Manifest.OriginalExtension, parsed.PayloadBytes, algCode, pubJson,
-                        string.Empty, keyRefDisplay, parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64,
-                        hops, parsed.SignatureValid && parsed.IntegrityValid, hasSignature: true,
-                        requestId: parsed.Manifest.RequestId);
-                    return;
-                }
-
-                if (isNaturallySecretlessOnInverse)
-                {
-                    string ownerLabel = ownerPeer?.NodeId ?? preferredOwner ?? NodeRuntimeState.GetOwnerNodeForAlgorithm(algCode);
-                    var choice = HologramDialog.ShowQuestion(this,
-                        $"No se pudo completar el descifrado remoto automático en {ownerLabel} ({algCode}):\n{autoErr}\n\n" +
-                        $"• Pulsa [Sí] para intentar ingresar una llave o secreto manual en LOCAL.\n" +
-                        $"• Pulsa [No] para GUARDAR el paquete cifrado en Consultas como 'Recibido'.\n" +
-                        $"• Pulsa [Cancelar] para mantener la solicitud en 'Pendiente'.",
-                        $"Descifrado Remoto — {ownerLabel}",
-                        includeCancel: true,
-                        iconType: HologramDialogType.Warning);
-
-                    if (choice == DialogResult.Cancel) return;
-                    if (choice == DialogResult.No)
-                    {
-                        FinalizeAcceptedSolicitud(
-                            db, sol, parsed.Manifest.PacketId, parsed.Manifest.OriginalFileName,
-                            parsed.Manifest.OriginalExtension, parsed.PayloadBytes, algCode, pubJson,
-                            string.Empty, keyRefDisplay, parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64,
-                            hops, parsed.SignatureValid && parsed.IntegrityValid, hasSignature: true,
-                            skipDecryptAndStoreReceived: true,
-                            requestId: parsed.Manifest.RequestId);
-                        return;
-                    }
-
-                    string? manualAsym = PromptExternalPassphraseModal(algCode, parsed.Manifest.ProducerNode, parsed.Manifest.SourceNode, parsed.SignatureValid);
-                    if (manualAsym == null) return;
-
-                    FinalizeAcceptedSolicitud(
-                        db, sol, parsed.Manifest.PacketId, parsed.Manifest.OriginalFileName,
-                        parsed.Manifest.OriginalExtension, parsed.PayloadBytes, algCode, pubJson,
-                        manualAsym, keyRefDisplay, parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64,
-                        hops, parsed.SignatureValid && parsed.IntegrityValid, hasSignature: true,
-                        requestId: parsed.Manifest.RequestId);
-                    return;
-                }
-            }
-
-            // PRIORIDAD 2: Algoritmo con secreto compartido (o falló resolución directa con keyId) -> Modal oscuro con botón [🌐 Pedir descifrado directo al nodo]
-            var modalRes = PromptV2SecretsModal(
-                algCode,
-                operation: "inverse",
-                producerNode: parsed.Manifest.ProducerNode,
-                sourceNode: parsed.Manifest.SourceNode,
-                sigValid: parsed.SignatureValid,
-                profile: profile,
-                pubParams: pubParams,
-                targetPeer: ownerPeer);
-
-            if (modalRes == null)
-                return;
-
-            if (modalRes.RequestDirectRemote)
-            {
-                var (directOk, directPlain, directZip, directErr) = await TryDirectRemoteInverseAndDecryptEndpointAsync(ownerPeer, modalRes.Options);
-                if (directOk && directPlain != null)
-                {
-                    FinalizeAcceptedSolicitud(
-                        db, sol, parsed.Manifest.PacketId, parsed.Manifest.OriginalFileName,
-                        parsed.Manifest.OriginalExtension, parsed.PayloadBytes, algCode, pubJson,
-                        string.Empty,
-                        ownerPeer != null ? $"remote://{ownerPeer.NodeId}/{parsed.Manifest.PacketId}" : keyRefDisplay,
-                        parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64,
-                        hops, parsed.SignatureValid && parsed.IntegrityValid, hasSignature: true,
-                        preDecryptedBytes: directPlain,
-                        requestId: parsed.Manifest.RequestId,
-                        remoteVerification: directZip?.Manifest.Verification);
-                    return;
-                }
-
-                string failNode = ownerPeer?.NodeId ?? preferredOwner ?? parsed.Manifest.ProducerNode;
-                HologramDialog.ShowError(this,
-                    $"El nodo {failNode} no devolvió el descifrado ni la llave directa para {parsed.Manifest.PacketId} ({algCode}):\n{directErr}\n\n" +
-                    $"La solicitud permanece intacta; vuelve a intentar ingresando la clave o guárdala en Consultas.",
-                    $"Descifrado Directo — {failNode}");
-                return;
-            }
-
-            if (ownerAvailable)
-            {
-                bool allowRemoteSend = ownerPeer!.IsConfirmed;
-                if (!allowRemoteSend)
-                {
-                    var confirmTofu = HologramDialog.ShowQuestion(this,
-                        $"El nodo dueño {ownerPeer.NodeId} ({ownerPeer.BaseUrl}) está Online pero su huella X.509 aún está 'Pendiente Confirmar':\n{ownerPeer.CertThumbprint}\n\n" +
-                        $"• [Sí] Fijar huella TOFU y delegar descifrado sellado CC-ENV-1 a {ownerPeer.NodeId}\n" +
-                        $"• [No] Descifrar en LOCAL sin enviar al nodo remoto",
-                        $"Confirmar TOFU para Descifrado Remoto — {ownerPeer.NodeId}",
-                        includeCancel: false);
-
-                    if (confirmTofu == DialogResult.Yes)
-                    {
-                        V2NetworkClient.ConfirmPeerTofu(ownerPeer);
-                        RefreshNetworkGrid();
-                        allowRemoteSend = true;
-                    }
-                }
-
-                if (allowRemoteSend)
-                {
-                    var (invSecretOk, plainSecretRemote, resultSecretZip, invSecretErr) = await V2NetworkClient.CallRemoteInverseAsync(
-                        ownerPeer,
-                        algCode,
-                        parsed.Manifest.PacketId,
-                        parsed.PayloadBytes,
-                        pubParams,
-                        keyId: lookupKeyId,
-                        secretsDictionary: modalRes.SecretsDictionary,
-                        options: modalRes.Options);
-
-                    if (invSecretOk && plainSecretRemote != null)
-                    {
-                        FinalizeAcceptedSolicitud(
-                            db, sol, parsed.Manifest.PacketId, parsed.Manifest.OriginalFileName,
-                            parsed.Manifest.OriginalExtension, parsed.PayloadBytes, algCode, pubJson,
-                            modalRes.LocalSecretKeyString,
-                            lookupKeyId != null ? $"keyRef://{ownerPeer.NodeId}/{lookupKeyId}" : $"remote://{ownerPeer.NodeId}/{parsed.Manifest.PacketId}",
-                            parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64,
-                            hops, parsed.SignatureValid && parsed.IntegrityValid, hasSignature: true,
-                            preDecryptedBytes: plainSecretRemote,
-                            requestId: parsed.Manifest.RequestId,
-                            remoteVerification: resultSecretZip?.Manifest.Verification);
-                        return;
-                    }
-
-                    var fallbackChoice = HologramDialog.ShowQuestion(this,
-                        $"El nodo {ownerPeer.NodeId} no pudo completar el descifrado remoto ({algCode}):\n{invSecretErr}\n\n" +
-                        $"• Pulsa [Sí] para intentar descifrado LOCAL con la clave/parámetros ingresados.\n" +
-                        $"• Pulsa [No] para GUARDAR el paquete cifrado en Consultas como 'Recibido'.\n" +
-                        $"• Pulsa [Cancelar] para dejar la solicitud en 'Pendiente'.",
-                        $"Fallback Local v2.0 — {algCode}",
-                        includeCancel: true,
-                        iconType: HologramDialogType.Warning);
-
-                    if (fallbackChoice == DialogResult.Cancel) return;
-
-                    string effectivePub = MergeLocalOptionsIntoPubParams(pubJson, modalRes.Options);
-                    FinalizeAcceptedSolicitud(
-                        db, sol, parsed.Manifest.PacketId, parsed.Manifest.OriginalFileName,
-                        parsed.Manifest.OriginalExtension, parsed.PayloadBytes, algCode, effectivePub,
-                        modalRes.LocalSecretKeyString, keyRefDisplay, parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64,
-                        hops, parsed.SignatureValid && parsed.IntegrityValid, hasSignature: true,
-                        skipDecryptAndStoreReceived: fallbackChoice == DialogResult.No,
-                        requestId: parsed.Manifest.RequestId);
-                    return;
-                }
-            }
-
-            // Nodo dueño offline o usuario prefirió local -> respaldo local automático con KeyInputParser + alias tolerantes
-            string effectiveLocalPub = MergeLocalOptionsIntoPubParams(pubJson, modalRes.Options);
-            FinalizeAcceptedSolicitud(
-                db, sol, parsed.Manifest.PacketId, parsed.Manifest.OriginalFileName,
-                parsed.Manifest.OriginalExtension, parsed.PayloadBytes, algCode, effectiveLocalPub,
-                modalRes.LocalSecretKeyString, keyRefDisplay, parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64,
-                hops, parsed.SignatureValid && parsed.IntegrityValid, hasSignature: true,
-                requestId: parsed.Manifest.RequestId);
-        }
-        catch (Exception ex)
-        {
-            HologramDialog.ShowError(this, $"Error al procesar solicitud v2.0:\n{ex.Message}", "Error");
-        }
-    }
-
-    private static string MergeLocalOptionsIntoPubParams(string pubJson, Dictionary<string, string>? modalOptions)
-    {
-        if (modalOptions == null || modalOptions.Count == 0)
-            return pubJson;
-
-        try
-        {
-            var dict = V2PacketZipService.ParseFlatPublicParameters(pubJson);
-            bool changed = false;
-            foreach (var kv in modalOptions)
-            {
-                if (!dict.ContainsKey(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
-                {
-                    dict[kv.Key] = kv.Value;
-                    changed = true;
-                }
-            }
-            return changed ? JsonSerializer.Serialize(dict) : pubJson;
-        }
-        catch
-        {
-            return pubJson;
-        }
-    }
-
-    private async Task AcceptAndDecryptSolicitudV1Async(AppDbContext db, SolicitudEntrante sol)
-    {
-        try
-        {
-            var parsed = V1PacketZipService.ReadPacketZip(sol.RutaZipTemporal);
-            string? secretKey = null;
-            string pubJson = parsed.Manifest.ParametrosPublicosJson;
-
-            var localMatch = db.RegistrosCifrados.FirstOrDefault(r => r.PacketId == parsed.Manifest.PacketId);
-            if (localMatch != null && !string.IsNullOrWhiteSpace(localMatch.LlaveSecretaBase64))
-            {
-                secretKey = localMatch.LlaveSecretaBase64;
-                if (string.IsNullOrWhiteSpace(pubJson) || pubJson == "{}")
-                    pubJson = localMatch.ParametrosPublicosJson;
-            }
-
-            if (string.IsNullOrWhiteSpace(secretKey) &&
-                !string.IsNullOrWhiteSpace(parsed.Manifest.LinkDescifradoRemoto) &&
-                parsed.Manifest.LinkDescifradoRemoto.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-            {
-                var remote = await V1NetworkClient.RequestRemoteKeyAsync(parsed.Manifest.LinkDescifradoRemoto);
-                if (remote.Success && !string.IsNullOrWhiteSpace(remote.LlaveSecretaBase64))
-                {
-                    secretKey = remote.LlaveSecretaBase64;
-                    if (string.IsNullOrWhiteSpace(pubJson) || pubJson == "{}")
-                        pubJson = remote.ParametrosPublicosJson;
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(secretKey))
-            {
-                string? manualKey = PromptExternalPassphraseModal(
-                    parsed.Manifest.AlgoritmoCodigo,
-                    parsed.Manifest.NodoRaiz,
-                    parsed.Manifest.SourceIp,
-                    parsed.SignatureValid);
-                if (manualKey == null)
-                    return;
-                secretKey = manualKey;
-            }
-
-            var hops = parsed.Manifest.RutaSaltos ?? new List<string> { parsed.Manifest.NodoRaiz };
-            if (!hops.Contains(NodeRuntimeState.CurrentNodeId))
-                hops.Add(NodeRuntimeState.CurrentNodeId);
-
-            _relayRootSignatureBase64 = parsed.Manifest.FirmaRaizBase64;
-            _relayRootCertBase64 = parsed.Manifest.CertificadoRaizBase64;
-            _relayRemoteDecryptLink = parsed.Manifest.LinkDescifradoRemoto;
-
-            FinalizeAcceptedSolicitud(
-                db,
-                sol,
-                parsed.Manifest.PacketId,
-                parsed.Manifest.NombreArchivo,
-                parsed.Manifest.Extension,
-                parsed.PayloadBytes,
-                parsed.Manifest.AlgoritmoCodigo,
-                pubJson,
-                secretKey,
-                parsed.Manifest.LinkDescifradoRemoto,
-                parsed.Manifest.NodoRaiz,
-                parsed.Manifest.FirmaRaizBase64,
-                hops,
-                parsed.SignatureValid && parsed.IntegrityValid,
-                parsed.HasSignature);
-        }
-        catch (Exception ex)
-        {
-            HologramDialog.ShowError(this, $"Error al procesar solicitud v1.0:\n{ex.Message}", "Error");
-        }
-    }
-
-    private void FinalizeAcceptedSolicitud(
-        AppDbContext db,
-        SolicitudEntrante sol,
-        string packetId,
-        string fileName,
-        string extension,
-        byte[] cipherBytes,
-        string algCode,
-        string pubJson,
-        string secretKey,
-        string keyLink,
-        string rootNode,
-        string rootSig,
-        List<string> hops,
-        bool sigValid,
-        bool hasSignature,
-        byte[]? preDecryptedBytes = null,
-        string? requestId = null,
-        ManifestVerification? remoteVerification = null,
-        bool skipDecryptAndStoreReceived = false)
-    {
-        _relayProducerNode = rootNode;
-        _relayHopHistory = new List<string>(hops);
-        _relaySourceZipPath = sol.RutaZipTemporal;
-        _isFromNetworkUntrusted = true;
-
-        var ctx = new DecryptionContext(
-            PacketId: packetId,
-            RequestId: requestId,
-            OriginalFileName: fileName,
-            OriginalExtension: extension);
-
-        bool decryptSucceeded = preDecryptedBytes != null;
-        string currentKeyAttempt = secretKey;
-
-        // Si aún no viene pre-descifrado por inverse remoto, probar descifrar con posibilidad de reintentar clave o conservar el paquete recibido en Consultas
-        while (!decryptSucceeded && !skipDecryptAndStoreReceived)
-        {
-            decryptSucceeded = ExecuteDecryption(
-                algCode,
-                cipherBytes,
-                currentKeyAttempt,
-                pubJson,
-                ctx,
-                showErrorMessageBox: false,
-                out string? decErr);
-
-            if (decryptSucceeded)
-                break;
-
             var retryChoice = HologramDialog.ShowQuestion(this,
-                $"No fue posible descifrar el paquete {packetId} ({algCode}) con la clave ingresada:\n\n" +
-                $"Detalle criptográfico:\n{decErr}\n\n" +
+                $"No fue posible descifrar el paquete {activeRes.PacketId} ({activeRes.AlgorithmCode}):\n\n" +
+                $"Detalle:\n{activeRes.Message}\n\n" +
                 $"• Pulsa [Sí] para REINTENTAR ingresando otra clave/llave.\n" +
                 $"• Pulsa [No] para GUARDAR el paquete cifrado en Consultas (como 'Recibido') y marcar la solicitud como 'Aceptada'.\n" +
                 $"• Pulsa [Cancelar] para dejar la solicitud en estado 'Pendiente'.",
@@ -1224,83 +889,73 @@ public partial class FormDashboard
 
             if (retryChoice == DialogResult.No)
             {
-                break;
+                await PersistFailedAttemptAsReceivedAsync(solicitudId, activeRes, activeKey);
+                return;
             }
 
-            string? newManualKey = PromptExternalPassphraseModal(
-                algCode,
-                rootNode,
-                sol.NodoOrigen,
-                sigValid);
+            var retryModal = PromptV2SecretsModal(
+                activeRes.AlgorithmCode,
+                operation: "inverse",
+                producerNode: activeRes.ProducerNode,
+                sourceNode: activeRes.SourceNode,
+                sigValid: activeRes.SignatureValid,
+                profile: activeRes.PeerAlgorithmProfile,
+                pubParams: activeRes.PublicParameters,
+                targetPeer: activeRes.ResponsiblePeer,
+                prefillSecret: activeKey);
 
-            if (newManualKey == null)
+            if (retryModal == null)
             {
                 RefreshSolicitudesGrid();
                 RefreshPendingSolicitudesBadge();
                 return;
             }
 
-            currentKeyAttempt = newManualKey;
+            activeKey = retryModal.LocalSecretKeyString;
+            activeOptions = retryModal.Options;
+
+            activeRes = await PacketWorkflowService.AcceptAndDecryptSolicitudAsync(
+                solicitudId,
+                manualSecretInput: retryModal.RequestDirectRemote ? null : activeKey,
+                allowRemoteInverse: true,
+                triggeredBy: "PC",
+                forceUnconfirmedRemote: true,
+                modalOptionsOverride: activeOptions,
+                skipAutoKeyLookup: !retryModal.RequestDirectRemote,
+                forceDirectRemote: retryModal.RequestDirectRemote);
         }
 
+        SwitchView("dashboard");
+    }
+
+    private async Task PersistFailedAttemptAsReceivedAsync(int solicitudId, AcceptWorkflowResult failedRes, string keyAttempt)
+    {
         try
         {
-            var registroRecibido = new RegistroCifrado
-            {
-                UsuarioId = _currentUser.Id,
-                PacketId = packetId,
-                NombreArchivo = fileName,
-                Extension = extension,
-                BytesCifrados = Convert.ToBase64String(cipherBytes),
-                AlgoritmoCodigo = algCode,
-                ParametrosPublicosJson = pubJson,
-                LlaveSecretaBase64 = currentKeyAttempt,
-                LinkDescifradoRemoto = keyLink,
-                NodoRaiz = rootNode,
-                FirmaRaizBase64 = rootSig,
-                RutaSaltosJson = JsonSerializer.Serialize(hops),
-                Origen = "Recibido",
-                FechaOperacion = DateTime.Now
-            };
+            var storedRec = await PacketWorkflowService.StoreSolicitudAsReceivedAsync(solicitudId, failedRes, keyAttempt);
+            if (storedRec == null) return;
 
-            db.RegistrosCifrados.Add(registroRecibido);
-            sol.Estado = "Aceptada";
-            db.SaveChanges();
+            _relayProducerNode = storedRec.NodoRaiz;
+            _relayHopHistory = V2PacketZipService.TryDeserializeHops(storedRec.RutaSaltosJson);
+            _relayRemoteDecryptLink = storedRec.LinkDescifradoRemoto;
+            _isFromNetworkUntrusted = true;
 
-            _activeRecord = registroRecibido;
-            _currentFileName = registroRecibido.NombreArchivo;
-            _currentExtension = registroRecibido.Extension;
-            SelectAlgorithmInCombo(registroRecibido.AlgoritmoCodigo);
-            UpdateMetadataPanel(registroRecibido, sigValid, hasSignature);
+            _activeRecord = storedRec;
+            _currentFileName = storedRec.NombreArchivo;
+            _currentExtension = storedRec.Extension;
+            _currentBytes = failedRes.CipherPayloadBytes ?? Array.Empty<byte>();
+            _isShowingEncrypted = true;
+
+            SelectAlgorithmInCombo(storedRec.AlgoritmoCodigo);
+            UpdateMetadataPanel(storedRec, failedRes.SignatureValid, failedRes.HasSignature);
+            HideVerificationBanner();
+            _hologram.TriggerEncryptAnimation(storedRec.AlgoritmoCodigo);
+            RenderCurrentBytesInViewer();
 
             RefreshSolicitudesGrid();
             RefreshPendingSolicitudesBadge();
             RefreshConsultasGrid();
-
             SwitchView("dashboard");
-
-            if (preDecryptedBytes != null)
-            {
-                _currentBytes = preDecryptedBytes;
-                _isShowingEncrypted = false;
-                _hologram.TriggerDecryptAnimation(algCode);
-                RenderCurrentBytesInViewer();
-
-                if (remoteVerification != null)
-                    ShowVerificationBanner(remoteVerification.Valid, remoteVerification.Detail);
-                else if (algCode is "HASHSHA" or "HMACSHA256")
-                    ShowVerificationBanner(true, $"VERIFICACIÓN VÁLIDA ({algCode}) confirmada por {rootNode}.");
-                else
-                    HideVerificationBanner();
-            }
-            else if (!decryptSucceeded)
-            {
-                HideVerificationBanner();
-                _currentBytes = cipherBytes;
-                _isShowingEncrypted = true;
-                _hologram.TriggerEncryptAnimation(algCode);
-                RenderCurrentBytesInViewer();
-            }
         }
         catch (Exception sqlEx)
         {
@@ -2515,15 +2170,36 @@ public partial class FormDashboard
 
     private void BuildSettingsView()
     {
-        var panel = new Panel { Dock = DockStyle.Fill, BackColor = HologramTheme.BackgroundBase, Visible = false };
+        var panel = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = HologramTheme.BackgroundBase,
+            AutoScroll = true,
+            Visible = false
+        };
         _views["settings"] = panel;
         _viewHost.Controls.Add(panel);
 
+        var rootStack = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = HologramTheme.BackgroundBase
+        };
+        rootStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        rootStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        rootStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
         var grid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 365,
             ColumnCount = 2,
             RowCount = 1,
+            Margin = new Padding(0, 0, 0, 14),
             BackColor = HologramTheme.BackgroundBase
         };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
@@ -2533,10 +2209,10 @@ public partial class FormDashboard
         var lblCertTitle = new Label
         {
             Text = $"Identidad {NodeRuntimeState.CurrentNodeId} & Certificado X.509 v{NodeRuntimeState.ProtocolVersion} (DPAPI)",
-            Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
+            Font = new Font("Segoe UI", 13f, FontStyle.Bold),
             ForeColor = HologramTheme.HologramCyan,
             Dock = DockStyle.Top,
-            Height = 36,
+            Height = 34,
             BackColor = HologramTheme.PanelGlass
         };
         _txtSettingsCertInfo = HologramTheme.CreateDarkTextBox(multiline: true, readOnly: true, mono: true);
@@ -2547,7 +2223,7 @@ public partial class FormDashboard
             Text = "🔄 Regenerar Certificado X.509 RSA-2048",
             Variant = NeonButtonVariant.Primary,
             Dock = DockStyle.Bottom,
-            Height = 44
+            Height = 42
         };
         btnRegen.Click += async (_, _) =>
         {
@@ -2559,7 +2235,7 @@ public partial class FormDashboard
                 $"Certificado X.509 v{NodeRuntimeState.ProtocolVersion} — {NodeRuntimeState.CurrentNodeId}");
         };
 
-        var certSpacer = new Panel { Dock = DockStyle.Bottom, Height = 12, BackColor = HologramTheme.PanelGlass };
+        var certSpacer = new Panel { Dock = DockStyle.Bottom, Height = 10, BackColor = HologramTheme.PanelGlass };
         leftCard.Controls.Add(_txtSettingsCertInfo);
         leftCard.Controls.Add(certSpacer);
         leftCard.Controls.Add(btnRegen);
@@ -2569,20 +2245,20 @@ public partial class FormDashboard
         var lblDbTitle = new Label
         {
             Text = "SQLite (Modo WAL / TOFU / Anti-Replay) & Holograma",
-            Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
+            Font = new Font("Segoe UI", 13f, FontStyle.Bold),
             ForeColor = HologramTheme.HologramViolet,
             Dock = DockStyle.Top,
-            Height = 36,
+            Height = 34,
             BackColor = HologramTheme.PanelGlass
         };
 
         _lblSettingsDbStats = new Label
         {
             Dock = DockStyle.Top,
-            Height = 200,
-            Font = HologramTheme.FontMono(9f),
+            Height = 165,
+            Font = HologramTheme.FontMono(8.8f),
             ForeColor = HologramTheme.TextPrimary,
-            Padding = new Padding(0, 8, 0, 8),
+            Padding = new Padding(0, 6, 0, 6),
             BackColor = HologramTheme.PanelGlass
         };
 
@@ -2590,8 +2266,8 @@ public partial class FormDashboard
         {
             Text = "PRUEBA RÁPIDA DE ESTADOS DEL HOLOGRAMA 3D:",
             Dock = DockStyle.Top,
-            Height = 30,
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            Height = 26,
+            Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
             ForeColor = HologramTheme.HologramCyan,
             BackColor = HologramTheme.PanelGlass
         };
@@ -2600,22 +2276,22 @@ public partial class FormDashboard
         {
             Dock = DockStyle.Fill,
             AutoScroll = true,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
-            Padding = new Padding(0, 6, 0, 6),
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            Padding = new Padding(0, 4, 0, 4),
             BackColor = HologramTheme.PanelGlass
         };
 
-        var btnTestIdle = new NeonButton { Text = "1. Estado Reposo (Cubo Azul)", Variant = NeonButtonVariant.Cyan, Margin = new Padding(0, 0, 0, 8) };
-        btnTestIdle.FitToText(minWidth: 340, height: 40);
+        var btnTestIdle = new NeonButton { Text = "1. Reposo (Azul)", Variant = NeonButtonVariant.Cyan, Margin = new Padding(0, 2, 8, 6) };
+        btnTestIdle.FitToText(minWidth: 165, height: 36);
         btnTestIdle.Click += (_, _) => { _hologram.SetIdle(string.Empty); SwitchView("dashboard"); };
 
-        var btnTestLock = new NeonButton { Text = "2. Estado Cifrar (Candado Cerrado Rojo)", Variant = NeonButtonVariant.Danger, Margin = new Padding(0, 0, 0, 8) };
-        btnTestLock.FitToText(minWidth: 340, height: 40);
+        var btnTestLock = new NeonButton { Text = "2. Cifrar (Rojo)", Variant = NeonButtonVariant.Danger, Margin = new Padding(0, 2, 8, 6) };
+        btnTestLock.FitToText(minWidth: 165, height: 36);
         btnTestLock.Click += (_, _) => { _hologram.TriggerEncryptAnimation("AESGCM"); SwitchView("dashboard"); };
 
-        var btnTestUnlock = new NeonButton { Text = "3. Estado Descifrar (Candado Abierto Verde)", Variant = NeonButtonVariant.Success, Margin = new Padding(0, 0, 0, 8) };
-        btnTestUnlock.FitToText(minWidth: 340, height: 40);
+        var btnTestUnlock = new NeonButton { Text = "3. Descifrar (Verde)", Variant = NeonButtonVariant.Success, Margin = new Padding(0, 2, 0, 6) };
+        btnTestUnlock.FitToText(minWidth: 185, height: 36);
         btnTestUnlock.Click += (_, _) => { _hologram.TriggerDecryptAnimation("AESGCM"); SwitchView("dashboard"); };
 
         testFlow.Controls.AddRange(new Control[] { btnTestIdle, btnTestLock, btnTestUnlock });
@@ -2627,7 +2303,365 @@ public partial class FormDashboard
 
         grid.Controls.Add(leftCard, 0, 0);
         grid.Controls.Add(rightCard, 1, 0);
-        panel.Controls.Add(grid);
+
+        // Panel de Control Remoto por Telegram Bot (@Cryto444_bot)
+        var telegramCard = new GlassPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            CornerRadius = 18,
+            NeonBorderGlow = true,
+            BorderColor = HologramTheme.HologramCyan,
+            Padding = new Padding(20),
+            Margin = new Padding(0)
+        };
+
+        var tgLayout = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            BackColor = HologramTheme.PanelGlass
+        };
+
+        var tgHeaderFlow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            WrapContents = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            BackColor = HologramTheme.PanelGlass,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+
+        var lblTgTitle = new Label
+        {
+            Text = "🤖 Control Remoto por Telegram (@Cryto444_bot)",
+            Font = new Font("Segoe UI", 13f, FontStyle.Bold),
+            ForeColor = HologramTheme.HologramCyan,
+            AutoSize = true,
+            Margin = new Padding(0, 0, 16, 4),
+            BackColor = HologramTheme.PanelGlass
+        };
+
+        _lblTelegramStatus = new Label
+        {
+            Text = "● Estado: Desactivado",
+            Font = new Font("Segoe UI Semibold", 10f, FontStyle.Bold),
+            ForeColor = HologramTheme.TextSecondary,
+            AutoSize = true,
+            Margin = new Padding(0, 3, 0, 4),
+            BackColor = HologramTheme.PanelGlass
+        };
+
+        tgHeaderFlow.Controls.Add(lblTgTitle);
+        tgHeaderFlow.Controls.Add(_lblTelegramStatus);
+        tgLayout.Controls.Add(tgHeaderFlow);
+
+        var tgTokenRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            WrapContents = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            BackColor = HologramTheme.PanelGlass,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+
+        var lblToken = new Label
+        {
+            Text = "Bot Token (cifrado con DPAPI):",
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            ForeColor = HologramTheme.TextPrimary,
+            AutoSize = true,
+            Padding = new Padding(0, 8, 8, 0),
+            BackColor = HologramTheme.PanelGlass
+        };
+
+        _txtTelegramToken = HologramTheme.CreateDarkTextBox(multiline: false, readOnly: false, mono: true);
+        _txtTelegramToken.UseSystemPasswordChar = true;
+        _txtTelegramToken.Width = 340;
+        _txtTelegramToken.Height = 34;
+        _txtTelegramToken.Margin = new Padding(0, 2, 10, 2);
+
+        var btnSaveToken = new NeonButton
+        {
+            Text = "💾 Guardar Token",
+            Variant = NeonButtonVariant.Primary,
+            Margin = new Padding(0, 0, 8, 0)
+        };
+        btnSaveToken.FitToText(minWidth: 160, height: 36);
+        btnSaveToken.Click += async (_, _) =>
+        {
+            string rawToken = _txtTelegramToken.Text.Trim();
+            if (string.IsNullOrWhiteSpace(rawToken))
+            {
+                HologramDialog.ShowWarning(this, "Ingresa el Bot Token de Telegram antes de guardar.", "Telegram Bot");
+                return;
+            }
+
+            btnSaveToken.Enabled = false;
+            try
+            {
+                var (ok, botUsername, msg) = await TelegramBotBridgeService.Instance.ValidateTokenAsync(rawToken);
+                if (!ok)
+                {
+                    HologramDialog.ShowError(this, msg, "Validación de Token Telegram");
+                    return;
+                }
+
+                var settings = TelegramConfigStore.Load();
+                settings.BotToken = rawToken;
+                TelegramConfigStore.Save(settings);
+
+                if (settings.Enabled)
+                {
+                    await TelegramBotBridgeService.Instance.StopAsync();
+                    await TelegramBotBridgeService.Instance.StartAsync();
+                }
+
+                RefreshTelegramSettingsUi();
+                HologramDialog.ShowSuccess(this,
+                    $"Token guardado de forma segura con Windows DPAPI.\nBot verificado: {botUsername ?? "@Cryto444_bot"}",
+                    "Token Guardado (DPAPI)");
+            }
+            finally
+            {
+                if (!btnSaveToken.IsDisposed) btnSaveToken.Enabled = true;
+            }
+        };
+
+        tgTokenRow.Controls.Add(lblToken);
+        tgTokenRow.Controls.Add(_txtTelegramToken);
+        tgTokenRow.Controls.Add(btnSaveToken);
+        tgLayout.Controls.Add(tgTokenRow);
+
+        _lblTelegramPairing = new Label
+        {
+            Text = "Dispositivo vinculado: Ninguno (requiere emparejamiento con código único)",
+            Font = new Font("Segoe UI", 9.5f),
+            ForeColor = HologramTheme.TextSecondary,
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 8),
+            BackColor = HologramTheme.PanelGlass
+        };
+        tgLayout.Controls.Add(_lblTelegramPairing);
+
+        var tgBtnRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            WrapContents = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            BackColor = HologramTheme.PanelGlass,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+
+        var btnPairPhone = new NeonButton
+        {
+            Text = "🔗 Vincular Celular",
+            Variant = NeonButtonVariant.Cyan,
+            Margin = new Padding(0, 2, 8, 4)
+        };
+        btnPairPhone.FitToText(minWidth: 165, height: 36);
+        btnPairPhone.Click += async (_, _) =>
+        {
+            var settings = TelegramConfigStore.Load();
+            if (string.IsNullOrWhiteSpace(settings.BotToken))
+            {
+                HologramDialog.ShowWarning(this,
+                    "Guarda primero un Bot Token válido de Telegram antes de vincular tu celular.",
+                    "Vincular Celular");
+                return;
+            }
+
+            if (!settings.Enabled)
+            {
+                settings.Enabled = true;
+                TelegramConfigStore.Save(settings);
+            }
+            await TelegramBotBridgeService.Instance.StartAsync();
+
+            var (code, expiresUtc) = TelegramBotBridgeService.Instance.GeneratePairingCode();
+            RefreshTelegramSettingsUi();
+
+            HologramDialog.ShowInfo(this,
+                $"Código temporal de un solo uso (expira en 3 min, a las {expiresUtc.ToLocalTime():HH:mm:ss}):\n\n" +
+                $"          {code}\n\n" +
+                $"Pasos en tu celular dentro de Telegram:\n" +
+                $"1. Abre el chat de {TelegramBotBridgeService.Instance.BotUsername ?? "@Cryto444_bot"}.\n" +
+                $"2. Envía exactamente el mensaje:\n" +
+                $"   /vincular {code}\n\n" +
+                $"Por seguridad, solo ese ChatId autorizado podrá operar el bot.",
+                "Vincular Celular con Telegram");
+        };
+
+        var btnUnlinkPhone = new NeonButton
+        {
+            Text = "🔓 Desvincular",
+            Variant = NeonButtonVariant.Danger,
+            Margin = new Padding(0, 2, 8, 4)
+        };
+        btnUnlinkPhone.FitToText(minWidth: 145, height: 36);
+        btnUnlinkPhone.Click += async (_, _) =>
+        {
+            await TelegramBotBridgeService.Instance.UnlinkAsync();
+            RefreshTelegramSettingsUi();
+            HologramDialog.ShowInfo(this,
+                "Se desvinculó el ChatId autorizado y el puente de Telegram quedó desactivado.",
+                "Telegram Desvinculado");
+        };
+
+        _btnToggleTelegramBot = new NeonButton
+        {
+            Text = "▶ Activar Bot",
+            Variant = NeonButtonVariant.Success,
+            Margin = new Padding(0, 2, 8, 4)
+        };
+        _btnToggleTelegramBot.FitToText(minWidth: 165, height: 36);
+        _btnToggleTelegramBot.Click += async (_, _) =>
+        {
+            var settings = TelegramConfigStore.Load();
+            bool targetEnable = !settings.Enabled;
+            if (targetEnable && string.IsNullOrWhiteSpace(settings.BotToken))
+            {
+                HologramDialog.ShowWarning(this,
+                    "Configura y guarda primero el Bot Token de Telegram antes de activar el bot.",
+                    "Telegram Bot");
+                return;
+            }
+
+            _btnToggleTelegramBot.Enabled = false;
+            try
+            {
+                await TelegramBotBridgeService.Instance.SetEnabledAsync(targetEnable);
+                RefreshTelegramSettingsUi();
+            }
+            finally
+            {
+                if (!_btnToggleTelegramBot.IsDisposed) _btnToggleTelegramBot.Enabled = true;
+            }
+        };
+
+        var btnTestTg = new NeonButton
+        {
+            Text = "🧪 Probar Notificación",
+            Variant = NeonButtonVariant.Secondary,
+            Margin = new Padding(0, 2, 0, 4)
+        };
+        btnTestTg.FitToText(minWidth: 185, height: 36);
+        btnTestTg.Click += async (_, _) =>
+        {
+            btnTestTg.Enabled = false;
+            try
+            {
+                var (ok, msg) = await TelegramBotBridgeService.Instance.TestNotificationAsync();
+                if (ok)
+                    HologramDialog.ShowSuccess(this, msg, "Prueba de Telegram Exitosa");
+                else
+                    HologramDialog.ShowWarning(this, msg, "Prueba de Telegram");
+            }
+            finally
+            {
+                if (!btnTestTg.IsDisposed) btnTestTg.Enabled = true;
+            }
+        };
+
+        tgBtnRow.Controls.AddRange(new Control[] { btnPairPhone, btnUnlinkPhone, _btnToggleTelegramBot, btnTestTg });
+        tgLayout.Controls.Add(tgBtnRow);
+
+        _chkTelegramSendContent = new CheckBox
+        {
+            Text = "Enviar texto y archivos descifrados a Telegram (desactivar para enviar solo alertas)",
+            AutoSize = true,
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            ForeColor = HologramTheme.TextPrimary,
+            BackColor = HologramTheme.PanelGlass,
+            Margin = new Padding(0, 2, 0, 6)
+        };
+        _chkTelegramSendContent.CheckedChanged += (_, _) =>
+        {
+            if (_suppressTelegramToggleEvent) return;
+            var settings = TelegramConfigStore.Load();
+            settings.SendDecryptedContent = _chkTelegramSendContent.Checked;
+            TelegramConfigStore.Save(settings);
+        };
+        tgLayout.Controls.Add(_chkTelegramSendContent);
+
+        var lblTgPrivacy = new Label
+        {
+            Text = "Nota de privacidad: la API de Telegram Bot usa cifrado TLS cliente-servidor (no es cifrado de extremo a extremo en nube Telegram). Desmarca la casilla superior si solo deseas notificaciones sin exponer datos descifrados.",
+            Font = new Font("Segoe UI", 8.5f),
+            ForeColor = HologramTheme.TextSecondary,
+            AutoSize = true,
+            MaximumSize = new Size(920, 0),
+            BackColor = HologramTheme.PanelGlass
+        };
+        tgLayout.Controls.Add(lblTgPrivacy);
+
+        telegramCard.Controls.Add(tgLayout);
+
+        rootStack.Controls.Add(grid, 0, 0);
+        rootStack.Controls.Add(telegramCard, 0, 1);
+        panel.Controls.Add(rootStack);
+
+        RefreshTelegramSettingsUi();
+    }
+
+    private void RefreshTelegramSettingsUi()
+    {
+        if (_lblTelegramStatus == null || _lblTelegramPairing == null || _btnToggleTelegramBot == null || _chkTelegramSendContent == null)
+            return;
+
+        if (InvokeRequired)
+        {
+            BeginInvoke(RefreshTelegramSettingsUi);
+            return;
+        }
+
+        var settings = TelegramConfigStore.Load();
+        var rtStatus = TelegramBotBridgeService.Instance.Status;
+        string statusText = TelegramBotBridgeService.Instance.StatusText;
+
+        _lblTelegramStatus.Text = $"● Estado: {statusText}";
+        _lblTelegramStatus.ForeColor = rtStatus switch
+        {
+            TelegramRuntimeStatus.Escuchando => HologramTheme.Success,
+            TelegramRuntimeStatus.Conectando => HologramTheme.HologramCyan,
+            TelegramRuntimeStatus.SinInternet or TelegramRuntimeStatus.ErrorRed => HologramTheme.Danger,
+            _ => HologramTheme.TextSecondary
+        };
+
+        if (settings.AuthorizedChatId.HasValue)
+        {
+            string userPart = string.IsNullOrWhiteSpace(settings.AuthorizedUsername)
+                ? string.Empty
+                : $" ({settings.AuthorizedUsername})";
+            _lblTelegramPairing.Text = $"Dispositivo vinculado: ChatId {settings.AuthorizedChatId.Value}{userPart}";
+            _lblTelegramPairing.ForeColor = HologramTheme.Success;
+        }
+        else
+        {
+            _lblTelegramPairing.Text = "Dispositivo vinculado: Ninguno (pulsa 'Vincular Celular' para generar código de 6 dígitos)";
+            _lblTelegramPairing.ForeColor = HologramTheme.Warning;
+        }
+
+        if (!_txtTelegramToken.Focused)
+            _txtTelegramToken.Text = settings.BotToken;
+
+        _btnToggleTelegramBot.Text = settings.Enabled ? "⏸ Desactivar Bot" : "▶ Activar Bot";
+        _btnToggleTelegramBot.Variant = settings.Enabled ? NeonButtonVariant.Danger : NeonButtonVariant.Success;
+        _btnToggleTelegramBot.FitToText(minWidth: 165, height: 36);
+
+        _suppressTelegramToggleEvent = true;
+        try
+        {
+            _chkTelegramSendContent.Checked = settings.SendDecryptedContent;
+        }
+        finally
+        {
+            _suppressTelegramToggleEvent = false;
+        }
     }
 
     private void RefreshSettingsStats()
@@ -2658,5 +2692,7 @@ public partial class FormDashboard
             $"Tabla TrustedPeers : {tCount} nodo(s) en directorio TOFU\r\n" +
             $"Tabla SeenPackets  : {spCount} paquete(s) Anti-Replay\r\n" +
             $"Tabla AsymmetricKey: {kCount} par(es) de llave (DPAPI)";
+
+        RefreshTelegramSettingsUi();
     }
 }

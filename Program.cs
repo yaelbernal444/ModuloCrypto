@@ -94,7 +94,11 @@ internal static class Program
 
                 try
                 {
-                    runtime.StartAsync(NodeRuntimeState.ApiPort).GetAwaiter().GetResult();
+                    Task.Run(() => runtime.StartAsync(NodeRuntimeState.ApiPort)).GetAwaiter().GetResult();
+
+                    var tgSettings = TelegramConfigStore.Load();
+                    if (tgSettings.Enabled && !string.IsNullOrWhiteSpace(tgSettings.BotToken))
+                        Task.Run(() => TelegramBotBridgeService.Instance.StartAsync()).GetAwaiter().GetResult();
 
                     using var dashboard = new FormDashboard(authenticatedUser, runtime);
                     Application.Run(dashboard);
@@ -102,8 +106,9 @@ internal static class Program
                 }
                 finally
                 {
-                    // Detener y liberar completamente Kestrel y el socket UDP 5099 al cerrar sesión o salir
-                    runtime.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    // Detener puente de Telegram, Kestrel y el socket UDP 5099 al cerrar sesión o salir
+                    try { Task.Run(() => TelegramBotBridgeService.Instance.StopAsync()).GetAwaiter().GetResult(); } catch { }
+                    Task.Run(async () => await runtime.DisposeAsync().ConfigureAwait(false)).GetAwaiter().GetResult();
                     NodeRuntimeState.ActiveRuntime = null;
                 }
             }
@@ -1153,18 +1158,25 @@ internal static class Program
             }
 
             // Verificar HologramDialog (5 variantes) sin fugas y estética oscura exacta + ResetDashboardState en FormDashboard
-            foreach (HologramDialogType dlgType in Enum.GetValues<HologramDialogType>())
+            var prevSyncCtx = SynchronizationContext.Current;
+            try
             {
-                using var testDlg = new HologramDialog(dlgType, "Mensaje de diagnóstico\nLínea 2", "Título Prueba", HologramDialogButtons.YesNoCancel);
-                if (testDlg.BackColor != HologramTheme.BackgroundBase || testDlg.FormBorderStyle != FormBorderStyle.None)
-                    throw new Exception($"HologramDialog({dlgType}) no cumple tema oscuro sin bordes.");
-            }
+                foreach (HologramDialogType dlgType in Enum.GetValues<HologramDialogType>())
+                {
+                    using var testDlg = new HologramDialog(dlgType, "Mensaje de diagnóstico\nLínea 2", "Título Prueba", HologramDialogButtons.YesNoCancel);
+                    if (testDlg.BackColor != HologramTheme.BackgroundBase || testDlg.FormBorderStyle != FormBorderStyle.None)
+                        throw new Exception($"HologramDialog({dlgType}) no cumple tema oscuro sin bordes.");
+                }
 
-            using (var testDash = new FormDashboard(new Usuario { Id = 1, NombreUsuario = "selftest_op", NombreCompleto = "Operador SelfTest" }))
-            {
+                using var testDash = new FormDashboard(new Usuario { Id = 1, NombreUsuario = "selftest_op", NombreCompleto = "Operador SelfTest" });
                 testDash.ResetDashboardState();
                 if (!testDash.VerifyCleanResetSnapshot())
                     throw new Exception("ResetDashboardState() dejó estado residual en Visor, Manifiesto o Holograma.");
+            }
+            finally
+            {
+                // Restaura SynchronizationContext para evitar que WindowsFormsSynchronizationContext bloquee los await siguientes
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
             }
 
             // Flujo HTTP v2.0 activo con nodo EQ08 simulado (HASHSHA + HMACSHA256 forward/inverse + verification.valid)
@@ -1253,11 +1265,251 @@ internal static class Program
                 V2CertificateService.Initialize();
             }
 
+            // =========================================================================
+            // BLOQUE TELEGRAM BOT + WORKFLOW DESACOPLADO (DPAPI + Pairing + Offline Stub)
+            // =========================================================================
+            NodeRuntimeState.ConfigureForMode(ProtocolVersionMode.V2, teamNumber: 1);
+            V2CertificateService.Initialize();
+
+            string tgTempCfgPath = Path.Combine(Path.GetTempPath(), $"ModuloCrypto_TgCfg_{Guid.NewGuid():N}.dat");
+            string tgTempDbPath = Path.Combine(Path.GetTempPath(), $"ModuloCrypto_TgDb_{Guid.NewGuid():N}.db");
+            tempFiles.Add(tgTempCfgPath);
+            tempFiles.Add(tgTempDbPath);
+            tempFiles.Add(tgTempDbPath + "-shm");
+            tempFiles.Add(tgTempDbPath + "-wal");
+
+            // Token sintético efímero exclusivo de memoria/selftest (cero tokens reales en código/tests)
+            string ephemeralTestCred = $"selftest-ephemeral-{Guid.NewGuid():N}";
+            TelegramConfigStore.Save(new TelegramBotSettings
+            {
+                BotToken = ephemeralTestCred,
+                AuthorizedChatId = 777001,
+                AuthorizedUsername = "@selftest_op",
+                Enabled = true,
+                SendDecryptedContent = true
+            }, tgTempCfgPath);
+
+            byte[] encryptedCfgBytes = File.ReadAllBytes(tgTempCfgPath);
+            if (encryptedCfgBytes.Length == 0 ||
+                Encoding.UTF8.GetString(encryptedCfgBytes).Contains(ephemeralTestCred, StringComparison.Ordinal))
+            {
+                throw new Exception("TelegramConfigStore guardó credenciales sin cifrado DPAPI.");
+            }
+
+            var loadedTgCfg = TelegramConfigStore.Load(tgTempCfgPath);
+            if (loadedTgCfg.BotToken != ephemeralTestCred ||
+                loadedTgCfg.AuthorizedChatId != 777001 ||
+                loadedTgCfg.AuthorizedUsername != "@selftest_op" ||
+                !loadedTgCfg.Enabled ||
+                !loadedTgCfg.SendDecryptedContent)
+            {
+                throw new Exception("Falló round-trip DPAPI de TelegramConfigStore.");
+            }
+
+            AppDbContext.InitializeDatabase(tgTempDbPath);
+            var tgUserReg = AuthService.Register("Tg Tester", "tg_tester", "ClaveSegura!2026", "EQ01", "Tester", tgTempDbPath);
+            if (!tgUserReg.Success || tgUserReg.User == null)
+                throw new Exception("No se pudo registrar usuario temporal para prueba de Telegram.");
+
+            string tgHashPktId = Guid.NewGuid().ToString("D").ToLowerInvariant();
+            byte[] tgSamplePlain = Encoding.UTF8.GetBytes("Payload confidencial descifrado desde Telegram en ModuloCrypto 2026");
+            string tgHashDigestHex = Convert.ToHexString(SHA256.HashData(tgSamplePlain)).ToLowerInvariant();
+            string tgHashZip = V2PacketZipService.CreatePacketZip(
+                new RegistroCifrado
+                {
+                    UsuarioId = tgUserReg.User.Id,
+                    PacketId = tgHashPktId,
+                    NombreArchivo = "nota_hash.txt",
+                    Extension = ".txt",
+                    AlgoritmoCodigo = "HASHSHA",
+                    NodoRaiz = "EQ01"
+                },
+                tgSamplePlain,
+                packetType: "package",
+                operation: "forward",
+                explicitPublicParameters: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["hashAlgorithm"] = "SHA-256",
+                    ["digestHex"] = tgHashDigestHex
+                });
+            tempFiles.Add(tgHashZip);
+
+            string tgAesPktId = Guid.NewGuid().ToString("D").ToLowerInvariant();
+            string tgAesSecret = "llave-tg-selftest-2026";
+            var tgAesEnc = CryptoCatalog.GetStrategy("AESGCM").Encrypt(tgSamplePlain, tgAesSecret, tgAesPktId);
+            string tgAesZip = V2PacketZipService.CreatePacketZip(
+                new RegistroCifrado
+                {
+                    UsuarioId = tgUserReg.User.Id,
+                    PacketId = tgAesPktId,
+                    NombreArchivo = "secreto_tg.txt",
+                    Extension = ".txt",
+                    AlgoritmoCodigo = "AESGCM",
+                    NodoRaiz = "EQ01"
+                },
+                tgAesEnc.OutputBytes,
+                packetType: "package",
+                operation: "forward",
+                explicitPublicParameters: V2PacketZipService.ParseFlatPublicParameters(tgAesEnc.PublicParametersJson));
+            tempFiles.Add(tgAesZip);
+
+            int solRejectId, solHashId, solAesId;
+            using (var dbTgSeed = new AppDbContext(tgTempDbPath))
+            {
+                var solRej = new SolicitudEntrante
+                {
+                    PacketId = tgHashPktId + "-rej",
+                    NodoOrigen = "EQ01",
+                    IpOrigen = "127.0.0.1",
+                    NombreZip = Path.GetFileName(tgHashZip),
+                    AlgoritmoCodigo = "HASHSHA",
+                    FirmaX509Valida = true,
+                    RutaZipTemporal = tgHashZip,
+                    Estado = "Pendiente",
+                    FechaRecepcion = DateTime.Now
+                };
+                var solHash = new SolicitudEntrante
+                {
+                    PacketId = tgHashPktId,
+                    NodoOrigen = "EQ01",
+                    IpOrigen = "127.0.0.1",
+                    NombreZip = Path.GetFileName(tgHashZip),
+                    AlgoritmoCodigo = "HASHSHA",
+                    FirmaX509Valida = true,
+                    RutaZipTemporal = tgHashZip,
+                    Estado = "Pendiente",
+                    FechaRecepcion = DateTime.Now
+                };
+                var solAes = new SolicitudEntrante
+                {
+                    PacketId = tgAesPktId,
+                    NodoOrigen = "EQ01",
+                    IpOrigen = "127.0.0.1",
+                    NombreZip = Path.GetFileName(tgAesZip),
+                    AlgoritmoCodigo = "AESGCM",
+                    FirmaX509Valida = true,
+                    RutaZipTemporal = tgAesZip,
+                    Estado = "Pendiente",
+                    FechaRecepcion = DateTime.Now
+                };
+                dbTgSeed.SolicitudesEntrantes.AddRange(solRej, solHash, solAes);
+                dbTgSeed.SaveChanges();
+                solRejectId = solRej.Id;
+                solHashId = solHash.Id;
+                solAesId = solAes.Id;
+            }
+
+            // Config inicial sin ChatId para validar emparejamiento de un solo uso y rechazo silencioso
+            TelegramConfigStore.Save(new TelegramBotSettings
+            {
+                BotToken = ephemeralTestCred,
+                AuthorizedChatId = null,
+                AuthorizedUsername = null,
+                Enabled = true,
+                SendDecryptedContent = true
+            }, tgTempCfgPath);
+
+            var stubHandler = new SelftestTelegramHttpHandler();
+            int statusChangeEvents = 0;
+            DecryptedPacketOutcome? lastWorkflowOutcome = null;
+            Action<SolicitudEntrante> onReqChanged = _ => Interlocked.Increment(ref statusChangeEvents);
+            Action<DecryptedPacketOutcome> onDecrypted = outcome => lastWorkflowOutcome = outcome;
+            PacketWorkflowService.OnRequestStatusChanged += onReqChanged;
+            PacketWorkflowService.OnPacketDecrypted += onDecrypted;
+            try
+            {
+                using var tgBridge = new TelegramBotBridgeService(tgTempCfgPath, tgTempDbPath, stubHandler);
+
+                using (var unauthDoc = JsonDocument.Parse("{\"update_id\":1,\"message\":{\"message_id\":10,\"chat\":{\"id\":111222,\"username\":\"intruder\"},\"text\":\"/estado\"}}"))
+                    await tgBridge.ProcessUpdateElementAsync(unauthDoc.RootElement);
+                if (stubHandler.Requests.Count != 0)
+                    throw new Exception("Un chat no autorizado generó respuesta HTTP en lugar de descarte silencioso.");
+
+                var (pairCode, _) = tgBridge.GeneratePairingCode();
+                if (pairCode.Length != 6 || !pairCode.All(char.IsDigit))
+                    throw new Exception($"Código de vinculación inválido generado: {pairCode}");
+
+                using (var badPairDoc = JsonDocument.Parse("{\"update_id\":2,\"message\":{\"message_id\":11,\"chat\":{\"id\":111222},\"text\":\"/vincular 000000\"}}"))
+                    await tgBridge.ProcessUpdateElementAsync(badPairDoc.RootElement);
+                if (stubHandler.Requests.Count != 0 || TelegramConfigStore.Load(tgTempCfgPath).AuthorizedChatId != null)
+                    throw new Exception("El código incorrecto de vinculación no fue descartado silenciosamente.");
+
+                using (var goodPairDoc = JsonDocument.Parse($"{{\"update_id\":3,\"message\":{{\"message_id\":12,\"chat\":{{\"id\":888999,\"username\":\"owner_cell\"}},\"from\":{{\"username\":\"owner_cell\"}},\"text\":\"/vincular {pairCode}\"}}}}"))
+                    await tgBridge.ProcessUpdateElementAsync(goodPairDoc.RootElement);
+
+                var pairedCfg = TelegramConfigStore.Load(tgTempCfgPath);
+                if (pairedCfg.AuthorizedChatId != 888999 || pairedCfg.AuthorizedUsername != "@owner_cell")
+                    throw new Exception("Falló la vinculación legítima de ChatId mediante código de 6 dígitos.");
+
+                // Reutilización del mismo código debe rechazarse (un solo uso)
+                using (var reusePairDoc = JsonDocument.Parse($"{{\"update_id\":4,\"message\":{{\"message_id\":13,\"chat\":{{\"id\":555666}},\"text\":\"/vincular {pairCode}\"}}}}"))
+                    await tgBridge.ProcessUpdateElementAsync(reusePairDoc.RootElement);
+                if (TelegramConfigStore.Load(tgTempCfgPath).AuthorizedChatId != 888999)
+                    throw new Exception("El código de un solo uso permitió una segunda vinculación.");
+
+                // Intento no autorizado sobre callback_query debe descartarse silenciosamente sin alterar BD
+                using (var unauthCb = JsonDocument.Parse($"{{\"update_id\":5,\"callback_query\":{{\"id\":\"cb_x\",\"data\":\"accept:{solHashId}\",\"message\":{{\"message_id\":20,\"chat\":{{\"id\":555666}}}}}}}}"))
+                    await tgBridge.ProcessUpdateElementAsync(unauthCb.RootElement);
+                using (var dbCheckUnauth = new AppDbContext(tgTempDbPath))
+                {
+                    if (dbCheckUnauth.SolicitudesEntrantes.Find(solHashId)?.Estado != "Pendiente")
+                        throw new Exception("Un callback no autorizado alteró el estado de la solicitud.");
+                }
+
+                // Rechazo autorizado desde callback_query
+                using (var rejCb = JsonDocument.Parse($"{{\"update_id\":6,\"callback_query\":{{\"id\":\"cb_rej\",\"data\":\"reject:{solRejectId}\",\"message\":{{\"message_id\":21,\"chat\":{{\"id\":888999}}}}}}}}"))
+                    await tgBridge.ProcessUpdateElementAsync(rejCb.RootElement);
+
+                // Aceptación directa sin llave (HASHSHA) desde callback_query
+                using (var hashCb = JsonDocument.Parse($"{{\"update_id\":7,\"callback_query\":{{\"id\":\"cb_hash\",\"data\":\"accept:{solHashId}\",\"message\":{{\"message_id\":22,\"chat\":{{\"id\":888999}}}}}}}}"))
+                    await tgBridge.ProcessUpdateElementAsync(hashCb.RootElement);
+                if (lastWorkflowOutcome == null || lastWorkflowOutcome.AlgorithmCode != "HASHSHA")
+                {
+                    string reqDump = string.Join(" | ", stubHandler.Requests.Select(r => $"{r.Url.Split('/').LastOrDefault()}:{r.Body}"));
+                    throw new Exception($"La aceptación headless de HASHSHA no disparó OnPacketDecrypted. Requests=[{reqDump}]");
+                }
+
+                // Aceptación AESGCM con solicitud de llave manual + borrado automático deleteMessage
+                lastWorkflowOutcome = null;
+                using (var aesCb = JsonDocument.Parse($"{{\"update_id\":8,\"callback_query\":{{\"id\":\"cb_aes\",\"data\":\"accept:{solAesId}\",\"message\":{{\"message_id\":23,\"chat\":{{\"id\":888999}}}}}}}}"))
+                    await tgBridge.ProcessUpdateElementAsync(aesCb.RootElement);
+
+                if (!stubHandler.Requests.Any(r => r.Url.EndsWith("/sendMessage", StringComparison.Ordinal) && r.Body.Contains("requiere llave", StringComparison.OrdinalIgnoreCase)))
+                    throw new Exception("El callback AESGCM sin llave no solicitó la llave al chat autorizado.");
+
+                using (var aesKeyMsg = JsonDocument.Parse($"{{\"update_id\":9,\"message\":{{\"message_id\":404,\"chat\":{{\"id\":888999}},\"text\":\"{tgAesSecret}\"}}}}"))
+                    await tgBridge.ProcessUpdateElementAsync(aesKeyMsg.RootElement);
+
+                if (!stubHandler.Requests.Any(r => r.Url.EndsWith("/deleteMessage", StringComparison.Ordinal) && r.Body.Contains("404", StringComparison.Ordinal)))
+                    throw new Exception("El puente Telegram no ejecutó deleteMessage sobre el mensaje con la llave.");
+
+                if (lastWorkflowOutcome == null || !tgSamplePlain.SequenceEqual(lastWorkflowOutcome.PlainBytes))
+                    throw new Exception("El descifrado headless vía PacketWorkflowService + Telegram no recuperó los bytes exactos.");
+
+                using (var dbFinalTg = new AppDbContext(tgTempDbPath))
+                {
+                    if (dbFinalTg.SolicitudesEntrantes.Find(solRejectId)?.Estado != "Rechazada" ||
+                        dbFinalTg.SolicitudesEntrantes.Find(solHashId)?.Estado != "Aceptada" ||
+                        dbFinalTg.SolicitudesEntrantes.Find(solAesId)?.Estado != "Aceptada")
+                    {
+                        throw new Exception("Estados finales inconsistentes en BD tras flujo Telegram/PacketWorkflowService.");
+                    }
+                }
+
+                if (statusChangeEvents < 3)
+                    throw new Exception($"Eventos OnRequestStatusChanged esperados >= 3, recibidos: {statusChangeEvents}.");
+            }
+            finally
+            {
+                PacketWorkflowService.OnRequestStatusChanged -= onReqChanged;
+                PacketWorkflowService.OnPacketDecrypted -= onDecrypted;
+            }
+
             Console.WriteLine(
                 $"SELFTEST_OK: DualArchitecture=v1.0+v2.0, SinglePersistentDB={AppDbContext.DatabasePath}, Consolidation={AppDbContext.LastConsolidationReport}, " +
                 $"SQLiteWAL_CheckpointTruncate=OK, Legacy4PendingMigrationTo5thAndConsultas=OK, IPv4={primaryEp.Ipv4Address}({primaryEp.InterfaceName}), " +
                 $"Algorithms={passedAlgorithms}/21, Subnet_20_22_24_ScanHosts_Table4_1=OK, DarkUI_HologramDialog_ResetDashboard=OK, " +
-                $"V1_5FileZIP_DualAPI_RemoteKey=OK, V2_v3LocalKeyId_EQ08_HASH_HMAC_Inverse=OK, " +
+                $"V1_5FileZIP_DualAPI_RemoteKey=OK, V2_v3LocalKeyId_EQ08_HASH_HMAC_Inverse=OK, TelegramBridge_DPAPI_Pairing_Whitelist_Workflow=OK, " +
                 $"V2_StrictEmission_EQ01_Table4_2(AESGCM,DES)=OK, V2_CC_ENV_1_ExactByteSizes(32B,12B,16B,256B,NoCiphertextInResultEnvelope)=OK, " +
                 $"V2_EQ06_6ByteAliasTolerance(ivBase64,opt.keySizeBits,AAD_PacketId_or_Null,Base64_Hex_Passphrase)=OK, " +
                 $"V2_Interop_ADRs(0005,0006,0007,0012,NoCompression,UseProxyFalse)=OK, EQ08_HashHmac_ClassicalKeys(NoFormatException)=OK, " +
@@ -1273,6 +1525,28 @@ internal static class Program
         {
             foreach (var f in tempFiles)
                 TryDeleteFile(f);
+        }
+    }
+
+    private sealed class SelftestTelegramHttpHandler : HttpMessageHandler
+    {
+        public List<(string Url, string Body)> Requests { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string body = request.Content != null
+                ? await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+                : string.Empty;
+
+            lock (Requests)
+            {
+                Requests.Add((request.RequestUri?.ToString() ?? string.Empty, body));
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"ok\":true,\"result\":{}}", Encoding.UTF8, "application/json")
+            };
         }
     }
 

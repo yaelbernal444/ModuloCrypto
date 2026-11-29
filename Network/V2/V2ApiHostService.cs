@@ -816,6 +816,21 @@ public sealed class V2ApiHostService : IAsyncDisposable
             pubParams["padding"] = "PKCS7";
             pubParams["ivBase64"] = Convert.ToBase64String(des.IV);
         }
+        else if (algCode == "HASHSHA")
+        {
+            string hashAlg = "SHA-256";
+            if ((req.Options != null && req.Options.TryGetValue("hashAlgorithm", out var optHash) && !string.IsNullOrWhiteSpace(optHash)) ||
+                (req.Parameters != null && req.Parameters.TryGetValue("hashAlgorithm", out optHash) && !string.IsNullOrWhiteSpace(optHash)))
+            {
+                hashAlg = optHash.Trim().Contains("512", StringComparison.OrdinalIgnoreCase) ? "SHA-512" : "SHA-256";
+            }
+
+            byte[] digest = hashAlg == "SHA-512" ? SHA512.HashData(plainPayload) : SHA256.HashData(plainPayload);
+            cipherBytes = plainPayload;
+            rawKeyBytes = Array.Empty<byte>();
+            pubParams["hashAlgorithm"] = hashAlg;
+            pubParams["digestHex"] = Convert.ToHexString(digest).ToLowerInvariant();
+        }
         else
         {
             var strategy = CryptoCatalog.GetStrategy(algCode);

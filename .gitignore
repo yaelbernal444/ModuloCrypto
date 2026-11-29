@@ -39,6 +39,7 @@ bld/
 
 # SQLite local runtime databases, certificates, keys & node runtime artifacts
 *.db
+*.db-*
 *.db-shm
 *.db-wal
 *.sqlite
@@ -46,6 +47,7 @@ bld/
 *.pem
 *.cer
 *.key
+*.dat
 IncomingPackets/
 OutgoingPackets/
 ExportedPackets/

@@ -140,6 +140,10 @@ public partial class FormDashboard : Form
         NodeRuntimeState.OnPacketReceived += HandleIncomingPacketEvent;
         NodeRuntimeState.OnPeerDiscoveredOrChanged += HandlePeerChangedEvent;
         NetworkAddressService.OnNetworkEndpointsChanged += HandleNetworkEndpointsChangedEvent;
+        PacketWorkflowService.OnRequestStatusChanged += HandleWorkflowRequestStatusChanged;
+        PacketWorkflowService.OnPacketDecrypted += HandleWorkflowPacketDecrypted;
+        TelegramConfigStore.OnSettingsChanged += HandleTelegramSettingsChanged;
+        TelegramBotBridgeService.Instance.OnBridgeStatusChanged += HandleTelegramBridgeStatusChanged;
 
         _networkMonitorTimer = new System.Windows.Forms.Timer { Interval = 30_000 };
         _networkMonitorTimer.Tick += async (_, _) => await RunPeriodicNetworkMonitorTickAsync();
@@ -167,6 +171,10 @@ public partial class FormDashboard : Form
             NodeRuntimeState.OnPacketReceived -= HandleIncomingPacketEvent;
             NodeRuntimeState.OnPeerDiscoveredOrChanged -= HandlePeerChangedEvent;
             NetworkAddressService.OnNetworkEndpointsChanged -= HandleNetworkEndpointsChangedEvent;
+            PacketWorkflowService.OnRequestStatusChanged -= HandleWorkflowRequestStatusChanged;
+            PacketWorkflowService.OnPacketDecrypted -= HandleWorkflowPacketDecrypted;
+            TelegramConfigStore.OnSettingsChanged -= HandleTelegramSettingsChanged;
+            TelegramBotBridgeService.Instance.OnBridgeStatusChanged -= HandleTelegramBridgeStatusChanged;
             _dashboardToolTip.Dispose();
             _logoGlyphFont.Dispose();
             _logoTitleFont.Dispose();
@@ -195,6 +203,10 @@ public partial class FormDashboard : Form
             NodeRuntimeState.OnPacketReceived -= HandleIncomingPacketEvent;
             NodeRuntimeState.OnPeerDiscoveredOrChanged -= HandlePeerChangedEvent;
             NetworkAddressService.OnNetworkEndpointsChanged -= HandleNetworkEndpointsChangedEvent;
+            PacketWorkflowService.OnRequestStatusChanged -= HandleWorkflowRequestStatusChanged;
+            PacketWorkflowService.OnPacketDecrypted -= HandleWorkflowPacketDecrypted;
+            TelegramConfigStore.OnSettingsChanged -= HandleTelegramSettingsChanged;
+            TelegramBotBridgeService.Instance.OnBridgeStatusChanged -= HandleTelegramBridgeStatusChanged;
 
             try
             {
@@ -211,6 +223,90 @@ public partial class FormDashboard : Form
             _avatarInitialsFont.Dispose();
         }
         base.Dispose(disposing);
+    }
+
+    private void HandleWorkflowRequestStatusChanged(SolicitudEntrante _)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(() => HandleWorkflowRequestStatusChanged(_)); } catch { }
+            return;
+        }
+
+        RefreshSolicitudesGrid();
+        RefreshPendingSolicitudesBadge();
+    }
+
+    private void HandleTelegramSettingsChanged(TelegramBotSettings _)
+    {
+        if (IsDisposed) return;
+        RefreshTelegramSettingsUi();
+    }
+
+    private void HandleTelegramBridgeStatusChanged(TelegramRuntimeStatus _, string __)
+    {
+        if (IsDisposed) return;
+        RefreshTelegramSettingsUi();
+    }
+
+    private void HandleWorkflowPacketDecrypted(DecryptedPacketOutcome outcome)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(() => HandleWorkflowPacketDecrypted(outcome)); } catch { }
+            return;
+        }
+
+        RefreshSolicitudesGrid();
+        RefreshPendingSolicitudesBadge();
+        RefreshConsultasGrid();
+
+        if (outcome.TriggeredBy.StartsWith("PC-Dashboard", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        _relayProducerNode = outcome.Record.NodoRaiz;
+        _relayHopHistory = V2PacketZipService.TryDeserializeHops(outcome.Record.RutaSaltosJson);
+        _relayRemoteDecryptLink = outcome.Record.LinkDescifradoRemoto;
+        _isFromNetworkUntrusted = true;
+
+        _activeRecord = outcome.Record;
+        _currentFileName = outcome.FileName;
+        _currentExtension = outcome.Extension;
+        _currentBytes = outcome.PlainBytes.ToArray();
+        _isShowingEncrypted = false;
+        _binarySummaryReport = null;
+        _lastSavedDecryptedPath = null;
+
+        SelectAlgorithmInCombo(outcome.AlgorithmCode);
+        UpdateMetadataPanel(
+            outcome.Record,
+            outcome.VerificationValid,
+            !string.IsNullOrWhiteSpace(outcome.Record.FirmaRaizBase64));
+
+        _hologram.TriggerDecryptAnimation(outcome.AlgorithmCode);
+
+        bool isPlainText = PlainTextExtensions.Contains(_currentExtension);
+        bool isViewerImage = ImageViewerExtensions.Contains(_currentExtension);
+        if (!isPlainText && !isViewerImage)
+        {
+            _binarySummaryReport = BuildBinaryDecryptedReport(_currentBytes, _currentFileName, _currentExtension, outcome.AlgorithmCode, "Deshabilitada por seguridad para paquetes de red (usa [💾 Descargar Archivo] manualmente).");
+            SetViewerMode("TEXT");
+        }
+        else if (isViewerImage)
+        {
+            SetViewerMode("IMG");
+        }
+        else
+        {
+            SetViewerMode("TEXT");
+        }
+
+        if (!string.IsNullOrWhiteSpace(outcome.VerificationSummary))
+            ShowVerificationBanner(outcome.VerificationValid, outcome.VerificationSummary);
+        else
+            HideVerificationBanner();
     }
 
     internal bool VerifyCleanResetSnapshot()
@@ -1952,6 +2048,7 @@ public partial class FormDashboard : Form
             db.SaveChanges();
         }
 
+        _activeRecord = resultadoRecord;
         UpdateMetadataPanel(resultadoRecord, resultZip?.SignatureValid ?? true, hasSignature: true);
         RefreshConsultasGrid();
 
@@ -1960,18 +2057,35 @@ public partial class FormDashboard : Form
         else
             SetViewerMode("TEXT");
 
+        string? verSummary = null;
+        bool verValid = true;
         if (resultZip?.Manifest.Verification != null)
         {
-            ShowVerificationBanner(resultZip.Manifest.Verification.Valid, resultZip.Manifest.Verification.Detail);
+            verSummary = resultZip.Manifest.Verification.Detail;
+            verValid = resultZip.Manifest.Verification.Valid;
+            ShowVerificationBanner(verValid, verSummary);
         }
         else if (algCode is "HASHSHA" or "HMACSHA256")
         {
-            ShowVerificationBanner(true, $"VERIFICACIÓN VÁLIDA ({algCode}) confirmada por {responderNodeId}.");
+            verSummary = $"VERIFICACIÓN VÁLIDA ({algCode}) confirmada por {responderNodeId}.";
+            verValid = true;
+            ShowVerificationBanner(true, verSummary);
         }
         else
         {
             HideVerificationBanner();
         }
+
+        PacketWorkflowService.NotifyLocalOrRemoteDecryption(new DecryptedPacketOutcome(
+            Record: resultadoRecord,
+            PlainBytes: plainBytes.ToArray(),
+            FileName: _currentFileName,
+            Extension: _currentExtension,
+            AlgorithmCode: algCode,
+            SourceNode: responderNodeId,
+            VerificationSummary: verSummary,
+            VerificationValid: verValid,
+            TriggeredBy: "PC-Dashboard (Remoto)"));
     }
 
     private static bool PeerAdvertisesAlgorithm(PeerNode peer, string algCode)
@@ -2356,18 +2470,7 @@ public partial class FormDashboard : Form
                     autoSavedInfo = savedPath;
                 }
 
-                _binarySummaryReport =
-                    $"╔══════════════════════════════════════════════════════════════════╗\r\n" +
-                    $"║  ARCHIVO MULTIMEDIA / BINARIO DESCIFRADO CON ÉXITO               ║\r\n" +
-                    $"╚══════════════════════════════════════════════════════════════════╝\r\n\r\n" +
-                    $"• Archivo Recuperado : {_currentFileName}\r\n" +
-                    $"• Extensión          : {_currentExtension}\r\n" +
-                    $"• Tamaño Exacto      : {FormatFileSize(_currentBytes.Length)} ({_currentBytes.Length:N0} bytes)\r\n" +
-                    $"• Algoritmo Aplicado : {algCode}\r\n" +
-                    $"• Guardado Local     : {autoSavedInfo}\r\n\r\n" +
-                    $"ACCIONES DISPONIBLES:\r\n" +
-                    $"  1. Haz clic en [💾 Descargar Archivo] para guardarlo en la carpeta que elijas.\r\n" +
-                    $"  2. Cambia a la pestaña [Hex] si deseas inspeccionar los bytes crudos.";
+                _binarySummaryReport = BuildBinaryDecryptedReport(_currentBytes, _currentFileName, _currentExtension, algCode, autoSavedInfo);
 
                 SetViewerMode("TEXT");
             }
@@ -2384,6 +2487,21 @@ public partial class FormDashboard : Form
                 ShowVerificationBanner(res.Success, res.Summary);
             else
                 HideVerificationBanner();
+
+            if (_activeRecord != null)
+            {
+                string? verSummary = algCode is "HASHSHA" or "HMACSHA256" || !res.Success ? res.Summary : null;
+                PacketWorkflowService.NotifyLocalOrRemoteDecryption(new DecryptedPacketOutcome(
+                    Record: _activeRecord,
+                    PlainBytes: _currentBytes.ToArray(),
+                    FileName: _currentFileName,
+                    Extension: _currentExtension,
+                    AlgorithmCode: algCode,
+                    SourceNode: _activeRecord.NodoRaiz,
+                    VerificationSummary: verSummary,
+                    VerificationValid: res.Success,
+                    TriggeredBy: "PC-Dashboard (Local)"));
+            }
 
             return true;
         }
@@ -2408,6 +2526,24 @@ public partial class FormDashboard : Form
     {
         ExecuteDecryption(algCode, cipherBytes, secretKeyBase64, pubJson, context, showErrorMessageBox: true, out _);
     }
+
+    private static string BuildBinaryDecryptedReport(
+        byte[] bytes,
+        string fileName,
+        string extension,
+        string algCode,
+        string autoSavedInfo) =>
+        $"╔══════════════════════════════════════════════════════════════════╗\r\n" +
+        $"║  ARCHIVO MULTIMEDIA / BINARIO DESCIFRADO CON ÉXITO               ║\r\n" +
+        $"╚══════════════════════════════════════════════════════════════════╝\r\n\r\n" +
+        $"• Archivo Recuperado : {fileName}\r\n" +
+        $"• Extensión          : {extension}\r\n" +
+        $"• Tamaño Exacto      : {FormatFileSize(bytes.Length)} ({bytes.Length:N0} bytes)\r\n" +
+        $"• Algoritmo Aplicado : {algCode}\r\n" +
+        $"• Guardado Local     : {autoSavedInfo}\r\n\r\n" +
+        $"ACCIONES DISPONIBLES:\r\n" +
+        $"  1. Haz clic en [💾 Descargar Archivo] para guardarlo en la carpeta que elijas.\r\n" +
+        $"  2. Cambia a la pestaña [Hex] si deseas inspeccionar los bytes crudos.";
 
     public static string SaveDecryptedBinaryAutomatically(byte[] bytes, string fileName, string extension)
     {
