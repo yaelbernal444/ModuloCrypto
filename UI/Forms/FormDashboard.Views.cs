@@ -1011,6 +1011,7 @@ public partial class FormDashboard
         }
 
         bool isOptionalSecret = normAlg is "LSBSTEGO" or "DFTSPECTRAL";
+        int? affinePrefillModulus = null;
 
         // Construir definición dinámica de campos (Tabla 4.2 + perfil remoto /api/algorithms)
         var fieldDefs = new List<(string Name, string Label, string DefaultValue, bool AllowGenerate, int GenBytes)>();
@@ -1046,15 +1047,17 @@ public partial class FormDashboard
         }
         else if (normAlg == "EUCLIDESAFFINE")
         {
-            string defA = "5", defB = "8";
+            // Igual que el EQ06: a y b son secretos obligatorios, sin valores inventados.
+            string defA = string.Empty, defB = string.Empty;
             if (!string.IsNullOrWhiteSpace(prefillSecret) &&
-                EuclidesAffineStrategy.TryParseAffineParameters(prefillSecret, null, isEncrypt: true, out int pA, out int pB, out _))
+                EuclidesAffineStrategy.TryParseAffineParameters(prefillSecret, null, isEncrypt: true, out int pA, out int pB, out int pM))
             {
                 defA = pA.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 defB = pB.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                affinePrefillModulus = pM;
             }
             fieldDefs.Add(("a", "Multiplicador 'a' (coprimo con el módulo — impar para mod 256; 1,3,5,7,9,11,15,17,19,21,23,25 para mod 26):", defA, false, 0));
-            fieldDefs.Add(("b", "Desplazamiento 'b' (entero 0 a módulo - 1, por defecto 8):", defB, false, 0));
+            fieldDefs.Add(("b", "Desplazamiento 'b' (entero):", defB, false, 0));
         }
         else if (normAlg == "CAESAR")
         {
@@ -1187,11 +1190,12 @@ public partial class FormDashboard
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
-                ColumnCount = fd.AllowGenerate ? 2 : 1,
+                ColumnCount = fd.AllowGenerate ? 3 : 2,
                 BackColor = HologramTheme.PanelGlass,
                 Margin = new Padding(0, 0, 0, 6)
             };
             rowPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            rowPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             if (fd.AllowGenerate)
                 rowPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
@@ -1200,7 +1204,9 @@ public partial class FormDashboard
             txt.MinimumSize = new Size(320, 32);
             txt.Font = new Font("Cascadia Mono", 10f);
             txt.Text = fd.DefaultValue;
+            txt.UseSystemPasswordChar = true; // secreto oculto; se muestra con "Ver" (como el EQ06)
             rowPanel.Controls.Add(txt, 0, 0);
+            rowPanel.Controls.Add(CreatePeekButton(txt), 1, 0);
             inputBoxes[fd.Name] = txt;
 
             if (fd.AllowGenerate)
@@ -1214,7 +1220,7 @@ public partial class FormDashboard
                     Margin = new Padding(6, 0, 0, 0)
                 };
                 btnGen.Click += (_, _) => txt.Text = Convert.ToBase64String(RandomNumberGenerator.GetBytes(byteCount));
-                rowPanel.Controls.Add(btnGen, 1, 0);
+                rowPanel.Controls.Add(btnGen, 2, 0);
             }
 
             layout.Controls.Add(rowPanel);
@@ -1238,8 +1244,13 @@ public partial class FormDashboard
             cmbOptionSelector = new ComboBox();
             HologramTheme.StyleComboBox(cmbOptionSelector);
             cmbOptionSelector.Items.AddRange(new object[] { "256 (Bytes / Archivos)", "26 (Texto A-Z)" });
-            string existing = pubParams != null && pubParams.TryGetValue("modulus", out var m) ? m.Trim() : "256";
+            string existing = pubParams != null && pubParams.TryGetValue("modulus", out var m)
+                ? m.Trim()
+                : (affinePrefillModulus?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "256");
             cmbOptionSelector.SelectedIndex = existing == "26" ? 1 : 0;
+            // Al descifrar, el módulo viene en publicParameters del paquete: se muestra pero no se cambia.
+            if (!isForward && pubParams != null && pubParams.ContainsKey("modulus"))
+                cmbOptionSelector.Enabled = false;
         }
         else if (normAlg == "HMACSHA256")
         {
@@ -1326,8 +1337,13 @@ public partial class FormDashboard
 
             if (normAlg == "EUCLIDESAFFINE")
             {
-                string rawA = secDict.TryGetValue("a", out var avStr) ? avStr : "5";
-                string rawB = secDict.TryGetValue("b", out var bvStr) ? bvStr : "8";
+                if (!secDict.TryGetValue("a", out var avStr) || !secDict.TryGetValue("b", out var bvStr))
+                {
+                    HologramDialog.ShowWarning(dlg, "EUCLIDESAFFINE requiere los dos secretos: multiplicador 'a' y desplazamiento 'b'.", "Parámetros Afín");
+                    return;
+                }
+                string rawA = avStr;
+                string rawB = bvStr;
                 string modStr = optsDict != null && optsDict.TryGetValue("modulus", out var mvStr) ? mvStr : "256";
                 int modInt = modStr == "26" ? 26 : 256;
 
@@ -1375,7 +1391,7 @@ public partial class FormDashboard
             if (normAlg == "EUCLIDESAFFINE")
             {
                 string modStr = optsDict != null && optsDict.TryGetValue("modulus", out var mvStr) ? mvStr : "256";
-                localStr = $"{(secDict.TryGetValue("a", out var av) ? av : "5")},{(secDict.TryGetValue("b", out var bv) ? bv : "8")},{modStr}";
+                localStr = $"{secDict["a"]},{secDict["b"]},{modStr}";
             }
             else if (normAlg == "CAESAR" && isForward && optsDict != null && optsDict.TryGetValue("alphabet", out var cAlph))
             {

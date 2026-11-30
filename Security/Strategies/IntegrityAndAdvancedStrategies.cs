@@ -16,16 +16,26 @@ public sealed class LsbStegoStrategy : ICryptoStrategy
         Code = "LSBSTEGO",
         DisplayName = "Esteganografía LSB en PNG/BMP",
         Category = "Esteganografía",
-        Description = "Oculta la carga útil en los bits menos significativos (LSB) de píxeles RGB de una imagen PNG."
+        Description = "Oculta la carga útil en los bits menos significativos (LSB) de píxeles RGB de una imagen PNG (contraseña opcional, igual que el EQ06)."
     };
+
+    // Igual que el nodo EQ06 (RelayCryptoNode): secreto opcional "password". Si se da, ANTES de ocultar el archivo
+    // se cifra con AES-256-GCM, clave = SHA-256(UTF-8(password)), formato nonce(12) ‖ tag(16) ‖ cifrado.
+    // Bits: "LSBC" + longitud int32 big-endian + datos, en R,G,B de cada píxel de arriba abajo, bit más significativo primero.
+    private const int GcmNonceBytes = 12;
+    private const int GcmTagBytes = 16;
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
+        string password = NormalizePassword(optionalPassphrase);
+        bool passwordProtected = password.Length > 0;
+        byte[] hidden = passwordProtected ? EncryptWithPassword(plainBytes, password) : plainBytes;
+
         // Cabecera [4 bytes Magic "LSBC"][4 bytes longitud][payload]
-        byte[] packet = new byte[8 + plainBytes.Length];
+        byte[] packet = new byte[8 + hidden.Length];
         Encoding.ASCII.GetBytes("LSBC").CopyTo(packet, 0);
-        BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(4, 4), plainBytes.Length);
-        Buffer.BlockCopy(plainBytes, 0, packet, 8, plainBytes.Length);
+        BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(4, 4), hidden.Length);
+        Buffer.BlockCopy(hidden, 0, packet, 8, hidden.Length);
 
         int totalBits = packet.Length * 8;
         int pixelsNeeded = (totalBits + 2) / 3;
@@ -64,20 +74,26 @@ public sealed class LsbStegoStrategy : ICryptoStrategy
         bmp.Save(ms, ImageFormat.Png);
         byte[] pngBytes = ms.ToArray();
 
+        // publicParameters con los mismos nombres que publica el EQ06 (dueño oficial del 11)
+        var pubDict = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["bitsPerChannel"] = "1",
+            ["channels"] = "RGB",
+            ["header"] = "LSBC-BE32",
+            ["imageFormat"] = "PNG",
+            ["passwordProtected"] = passwordProtected ? "true" : "false",
+            ["payloadLengthBytes"] = hidden.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        };
+
         return new CryptoOperationResult
         {
             AlgorithmCode = Info.Code,
             OutputBytes = pngBytes,
-            SecretKeyBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes($"LSB-RGB-{side}x{side}")),
-            PublicParametersJson = JsonSerializer.Serialize(new
-            {
-                carrierFormat = "PNG-24bpp",
-                dimensions = $"{side}x{side}",
-                embeddedBytes = plainBytes.Length,
-                channels = "R,G,B (1-bit LSB)"
-            }),
+            // El único secreto del 11 es la contraseña opcional (vacío si no se usó)
+            SecretKeyBase64 = password,
+            PublicParametersJson = JsonSerializer.Serialize(pubDict),
             OutputExtensionOverride = ".png",
-            Summary = $"LSBSTEGO incrustado en imagen PNG {side}x{side} ({plainBytes.Length} bytes ocultos)."
+            Summary = $"LSBSTEGO incrustado en imagen PNG {side}x{side} ({plainBytes.Length} bytes ocultos{(passwordProtected ? ", con contraseña" : "")})."
         };
     }
 
@@ -93,11 +109,21 @@ public sealed class LsbStegoStrategy : ICryptoStrategy
             throw new CryptographicException("La imagen no contiene cabecera válida LSBSTEGO (LSBC).");
 
         int payloadLen = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(4, 4));
-        if (payloadLen < 0 || payloadLen > 50_000_000)
+        long capacityBytes = ((long)bmp.Width * bmp.Height * 3 / 8) - 8;
+        if (payloadLen < 0 || payloadLen > 50_000_000 || payloadLen > capacityBytes)
             throw new CryptographicException("Longitud de carga esteganográfica fuera de rango.");
 
         byte[] full = ExtractBytes(bmp, 0, 8 + payloadLen);
         byte[] payload = full[8..];
+
+        bool passwordProtected = IsPasswordProtected(publicParametersJson);
+        if (passwordProtected)
+        {
+            string password = NormalizePassword(secretKeyBase64);
+            if (password.Length == 0)
+                throw new CryptographicException("Este mensaje está protegido: falta el secreto password.");
+            payload = DecryptWithPassword(payload, password);
+        }
 
         return new CryptoOperationResult
         {
@@ -105,8 +131,112 @@ public sealed class LsbStegoStrategy : ICryptoStrategy
             OutputBytes = payload,
             SecretKeyBase64 = secretKeyBase64,
             PublicParametersJson = publicParametersJson,
-            Summary = $"LSBSTEGO extraído correctamente desde PNG ({payload.Length} bytes)."
+            Summary = $"LSBSTEGO extraído correctamente desde PNG ({payload.Length} bytes{(passwordProtected ? ", contraseña correcta" : "")})."
         };
+    }
+
+    /// <summary>
+    /// La contraseña llega tal cual (secreto "password"), como JSON {"password":"..."} o protegida con DPAPI en la BD local.
+    /// "." o "-" (respuesta del bot cuando no aplica) y las llaves viejas "LSB-RGB-NxN" cuentan como sin contraseña.
+    /// </summary>
+    private static string NormalizePassword(string? input)
+    {
+        string clean = SymmetricKeyHelper.SanitizeSecretInput(input);
+        if (clean.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(clean);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("password", out var pw) &&
+                    pw.ValueKind == JsonValueKind.String)
+                {
+                    clean = pw.GetString() ?? string.Empty;
+                }
+            }
+            catch { }
+        }
+
+        if (clean is "." or "-")
+            return string.Empty;
+        if (clean.StartsWith("LSB-RGB-", StringComparison.Ordinal))
+            return string.Empty;
+        if (KeyInputParser.TryDecodeBase64Strict(clean, out byte[] legacy) &&
+            Encoding.UTF8.GetString(legacy).StartsWith("LSB-RGB-", StringComparison.Ordinal))
+            return string.Empty;
+        return clean;
+    }
+
+    private static bool IsPasswordProtected(string? publicParametersJson)
+    {
+        if (string.IsNullOrWhiteSpace(publicParametersJson)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(publicParametersJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (!prop.Name.Equals("passwordProtected", StringComparison.OrdinalIgnoreCase)) continue;
+                return prop.Value.ValueKind switch
+                {
+                    JsonValueKind.True => true,
+                    JsonValueKind.String => string.Equals(prop.Value.GetString()?.Trim(), "true", StringComparison.OrdinalIgnoreCase),
+                    _ => false
+                };
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static byte[] EncryptWithPassword(byte[] payload, string password)
+    {
+        byte[] key = SHA256.HashData(Encoding.UTF8.GetBytes(password));
+        byte[] nonce = RandomNumberGenerator.GetBytes(GcmNonceBytes);
+        byte[] tag = new byte[GcmTagBytes];
+        byte[] cipher = new byte[payload.Length];
+        try
+        {
+            using var aes = new AesGcm(key, GcmTagBytes);
+            aes.Encrypt(nonce, payload, cipher, tag);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
+
+        byte[] output = new byte[GcmNonceBytes + GcmTagBytes + cipher.Length];
+        Buffer.BlockCopy(nonce, 0, output, 0, GcmNonceBytes);
+        Buffer.BlockCopy(tag, 0, output, GcmNonceBytes, GcmTagBytes);
+        Buffer.BlockCopy(cipher, 0, output, GcmNonceBytes + GcmTagBytes, cipher.Length);
+        return output;
+    }
+
+    private static byte[] DecryptWithPassword(byte[] data, string password)
+    {
+        if (data.Length < GcmNonceBytes + GcmTagBytes)
+            throw new CryptographicException("El mensaje oculto está incompleto.");
+
+        byte[] key = SHA256.HashData(Encoding.UTF8.GetBytes(password));
+        byte[] plain = new byte[data.Length - GcmNonceBytes - GcmTagBytes];
+        try
+        {
+            using var aes = new AesGcm(key, GcmTagBytes);
+            aes.Decrypt(
+                data.AsSpan(0, GcmNonceBytes),
+                data.AsSpan(GcmNonceBytes + GcmTagBytes),
+                data.AsSpan(GcmNonceBytes, GcmTagBytes),
+                plain);
+            return plain;
+        }
+        catch (CryptographicException)
+        {
+            throw new CryptographicException("La contraseña de la imagen es incorrecta.");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
     }
 
     private static int GetBit(byte[] data, int bitIndex)

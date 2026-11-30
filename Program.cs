@@ -1578,7 +1578,7 @@ internal static class Program
                 throw new Exception($"EUCLIDESAFFINE mod 256 no aplicó exactamente a=5, b=8: summary={affEnc256.Summary}, pub={affEnc256.PublicParametersJson}");
             }
 
-            foreach (string affineKeyInput in new[] { "5,8", "{\"a\":\"5\",\"b\":\"8\"}", "8", affEnc256.SecretKeyBase64 })
+            foreach (string affineKeyInput in new[] { "5,8", "{\"a\":\"5\",\"b\":\"8\"}", affEnc256.SecretKeyBase64 })
             {
                 var affDec256 = affineStrat.Decrypt(affEnc256.OutputBytes, affineKeyInput, affEnc256.PublicParametersJson);
                 if (!affinePlain256.SequenceEqual(affDec256.OutputBytes))
@@ -1605,6 +1605,16 @@ internal static class Program
             }
             if (!rejectedEvenA)
                 throw new Exception("EUCLIDESAFFINE no rechazó a=4 (no coprimo con 256).");
+
+            // Igual que el EQ06: sin a y b explícitos no hay cifrado ni descifrado (nada de a=5 / b=8 por omisión)
+            foreach (string incompleteKey in new[] { "", "8", "clave-prueba", "{\"b\":\"8\"}" })
+            {
+                bool rejectedIncomplete = false;
+                try { _ = affineStrat.Encrypt(affinePlain256, incompleteKey); }
+                catch (CryptographicException) { rejectedIncomplete = true; }
+                if (!rejectedIncomplete)
+                    throw new Exception($"EUCLIDESAFFINE aceptó una llave incompleta '{incompleteKey}' (debe pedir a y b).");
+            }
 
             var caesarStrat = CryptoCatalog.GetStrategy("CAESAR");
             var caesarEncAz = caesarStrat.Encrypt(Encoding.UTF8.GetBytes("ABC xyz!"), "3,A-Z");

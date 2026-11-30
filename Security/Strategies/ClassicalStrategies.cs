@@ -615,7 +615,8 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
         if (!TryParseAffineParameters(optionalPassphrase, publicParametersJson: null, isEncrypt: true, out int a, out int b, out int modulus))
-            throw new CryptographicException("Parámetros Afín inválidos: especifica multiplicador 'a' y desplazamiento 'b' (ej. \"5,8\").");
+            throw new CryptographicException("EUCLIDESAFFINE requiere los secretos a (multiplicador) y b (desplazamiento), enteros, y el módulo 256 o 26 (ej. \"5,8,256\").");
+        EnsureCoprime(a, modulus);
 
         a = ((a % modulus) + modulus) % modulus;
         b = ((b % modulus) + modulus) % modulus;
@@ -666,7 +667,8 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
     {
         if (!TryParseAffineParameters(secretKeyBase64, publicParametersJson, isEncrypt: false, out int a, out int b, out int modulus))
-            throw new CryptographicException("Llave Afín inválida: usa formato \"a,b\", un entero de desplazamiento \"b\", JSON {\"a\":\"5\",\"b\":\"8\"} o Base64 de 3 bytes.");
+            throw new CryptographicException("EUCLIDESAFFINE requiere los secretos a (multiplicador) y b (desplazamiento), enteros: \"a,b\" o JSON {\"a\":\"5\",\"b\":\"8\"}. El módulo sale de publicParameters.");
+        EnsureCoprime(a, modulus);
 
         a = ((a % modulus) + modulus) % modulus;
         b = ((b % modulus) + modulus) % modulus;
@@ -706,6 +708,11 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
         };
     }
 
+    /// <summary>
+    /// Lee a (multiplicador), b (desplazamiento) y el módulo (256 o 26), igual que el nodo EQ06:
+    /// a y b son secretos obligatorios (no hay valores por omisión) y el módulo es público (publicParameters.modulus).
+    /// Formatos aceptados: JSON {"a":"5","b":"8"} (con "modulus" opcional), "a,b", "a,b,m" o Base64/Hex de 2-3 bytes [a, b].
+    /// </summary>
     public static bool TryParseAffineParameters(
         string? input,
         string? publicParametersJson,
@@ -714,8 +721,8 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
         out int b,
         out int modulus)
     {
-        a = 5;
-        b = 8;
+        a = 0;
+        b = 0;
         modulus = 256;
 
         if (!string.IsNullOrWhiteSpace(publicParametersJson))
@@ -734,11 +741,9 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
 
         string trimmed = SymmetricKeyHelper.SanitizeSecretInput(input);
         if (string.IsNullOrWhiteSpace(trimmed))
-        {
-            return isEncrypt;
-        }
+            return false;
 
-        // 1. JSON: {"a":"5","b":"8","modulus":"256"} o {"a":5,"b":8}
+        // 1. JSON: {"a":"5","b":"8","modulus":"256"} o {"a":5,"b":8} (secretos del estándar: a y b)
         if (trimmed.StartsWith('{'))
         {
             try
@@ -750,33 +755,19 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
                     modulus = jsonMod;
                 }
 
-                bool hasA = KeyInputParser.TryGetJsonInt(doc.RootElement, out int jsonA, "a", "multiplier");
-                bool hasB = KeyInputParser.TryGetJsonInt(doc.RootElement, out int jsonB, "b", "shift", "offset");
-                if (hasA && hasB)
+                if (KeyInputParser.TryGetJsonInt(doc.RootElement, out int jsonA, "a", "multiplier") &&
+                    KeyInputParser.TryGetJsonInt(doc.RootElement, out int jsonB, "b", "shift", "offset"))
                 {
                     a = jsonA;
                     b = jsonB;
                     return true;
                 }
-                if (!hasA && hasB)
-                {
-                    a = 5;
-                    b = jsonB;
-                    return true;
-                }
             }
             catch { }
+            return false;
         }
 
-        // 2. Un solo número entero (ej. "8") -> desplazamiento b = 8, multiplicador por defecto a = 5
-        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int singleInt))
-        {
-            a = 5;
-            b = singleInt;
-            return true;
-        }
-
-        // 3. Texto con separador: "5,8", "5:8", "5 8" o "5,8,26"
+        // 2. Texto con separador: "5,8", "5:8", "5 8" o "5,8,26" (a, b y módulo opcional)
         var parts = trimmed.Split(new[] { ',', ';', ':', ' ', '\t', '|', '/' }, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length >= 2)
         {
@@ -800,25 +791,32 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
                 }
                 return true;
             }
+            return false;
         }
 
-        // 4. Retrocompatibilidad: Base64 o Hex de 3 bytes [a, b, aInv] (o >= 2 bytes [a, b])
-        if (KeyInputParser.TryDecodeBase64OrHex(trimmed, out byte[] raw) && raw.Length is 2 or 3)
+        // 3. Retrocompatibilidad: Base64 o Hex de 2 o 3 bytes [a, b, (aInv)]
+        if (!int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out _) &&
+            KeyInputParser.TryDecodeBase64OrHex(trimmed, out byte[] raw) && raw.Length is 2 or 3)
         {
             a = raw[0];
             b = raw[1];
             return true;
         }
 
-        // 5. Si al cifrar se pasa una frase genérica sin dígitos (p. ej. round-trip de catálogo), usar par coprimo canónico (5, 8)
-        if (isEncrypt && !trimmed.Any(char.IsDigit))
-        {
-            a = 5;
-            b = 8;
-            return true;
-        }
-
+        // Un solo número o una frase NO alcanzan: el afín necesita a y b (como en el nodo EQ06).
         return false;
+    }
+
+    /// <summary>Misma regla que el nodo EQ06: a debe ser coprimo con el módulo (mcd(a, m) = 1).</summary>
+    public static void EnsureCoprime(int a, int modulus)
+    {
+        if (!IsCoprime(a, modulus))
+        {
+            int norm = ((a % modulus) + modulus) % modulus;
+            throw new CryptographicException(
+                $"a={a} no es coprimo con {modulus} (mcd={GreatestCommonDivisor(norm, modulus)}); no tiene inverso. " +
+                (modulus == 256 ? "Con módulo 256, a debe ser impar." : "Con módulo 26, a debe ser 1, 3, 5, 7, 9, 11, 15, 17, 19, 21, 23 o 25."));
+        }
     }
 
     public static int ModInverse(int a, int m)

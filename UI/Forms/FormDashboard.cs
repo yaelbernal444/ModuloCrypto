@@ -74,6 +74,7 @@ public partial class FormDashboard : Form
     private TextBox _txtMetaHops = null!;
     private TextBox _txtMetaKeyRef = null!;
     private TextBox _txtMetaSecretKey = null!;
+    private bool _metaSecretKeyRevealed;
     private TextBox _txtMetaPublicJson = null!;
     private ComboBox _cmbTargetPeer = null!;
 
@@ -784,9 +785,23 @@ public partial class FormDashboard : Form
         _txtPassphrase = HologramTheme.CreateDarkTextBox();
         _txtPassphrase.Dock = DockStyle.Fill;
         _txtPassphrase.PlaceholderText = "Clave opcional (o auto-generar llave criptográfica)";
-        _txtPassphrase.Margin = new Padding(4, 5, 6, 5);
-        actionGrid.Controls.Add(_txtPassphrase, 0, 0);
-        actionGrid.SetColumnSpan(_txtPassphrase, 2);
+        _txtPassphrase.Margin = new Padding(0);
+        _txtPassphrase.UseSystemPasswordChar = true; // la clave es secreta: se oculta y se ve con "Ver"
+
+        var passRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(4, 5, 6, 5),
+            BackColor = HologramTheme.PanelGlass
+        };
+        passRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        passRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        passRow.Controls.Add(_txtPassphrase, 0, 0);
+        passRow.Controls.Add(CreatePeekButton(_txtPassphrase, height: 28), 1, 0);
+        actionGrid.Controls.Add(passRow, 0, 0);
+        actionGrid.SetColumnSpan(passRow, 2);
 
         _cmbTargetPeer = new ComboBox
         {
@@ -1075,11 +1090,12 @@ public partial class FormDashboard : Form
         {
             Dock = DockStyle.Top,
             AutoSize = true,
-            ColumnCount = 3,
+            ColumnCount = 4,
             RowCount = 1,
             BackColor = HologramTheme.PanelGlass
         };
         metaHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        metaHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         metaHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         metaHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
@@ -1114,9 +1130,25 @@ public partial class FormDashboard : Form
             TextAlign = ContentAlignment.MiddleRight,
             BackColor = HologramTheme.PanelGlass
         };
+        var btnPeekSecretKey = new NeonButton
+        {
+            Text = "👁 Ver Clave",
+            Variant = NeonButtonVariant.Secondary,
+            CornerRadius = 7,
+            Margin = new Padding(4, 1, 4, 1)
+        };
+        btnPeekSecretKey.FitToText(minWidth: 112, height: 26);
+        btnPeekSecretKey.Click += (_, _) =>
+        {
+            _metaSecretKeyRevealed = !_metaSecretKeyRevealed;
+            btnPeekSecretKey.Text = _metaSecretKeyRevealed ? "🙈 Ocultar" : "👁 Ver Clave";
+            ApplyMetaSecretKeyMask();
+        };
+
         metaHeader.Controls.Add(lblMetaTitle, 0, 0);
-        metaHeader.Controls.Add(btnCopySecretKey, 1, 0);
-        metaHeader.Controls.Add(_lblMetaSignatureBadge, 2, 0);
+        metaHeader.Controls.Add(btnPeekSecretKey, 1, 0);
+        metaHeader.Controls.Add(btnCopySecretKey, 2, 0);
+        metaHeader.Controls.Add(_lblMetaSignatureBadge, 3, 0);
 
         var metaGrid = new TableLayoutPanel
         {
@@ -1139,7 +1171,7 @@ public partial class FormDashboard : Form
         _txtMetaRootNode = AddMetaRow(metaGrid, 1, NodeRuntimeState.IsV2 ? "Productor" : "Nodo Raíz", NodeRuntimeState.CurrentNodeId);
         _txtMetaHops = AddMetaRow(metaGrid, 2, "Ruta", NodeRuntimeState.CurrentNodeId);
         _txtMetaKeyRef = AddMetaRow(metaGrid, 3, NodeRuntimeState.IsV2 ? "KeyRef" : "Link Remoto", $"owner={NodeRuntimeState.CurrentNodeId}");
-        _txtMetaSecretKey = AddMetaRow(metaGrid, 4, "Clave Base64", "---");
+        _txtMetaSecretKey = AddMetaRow(metaGrid, 4, "Clave", "---");
 
         var lblPub = new Label
         {
@@ -1453,7 +1485,11 @@ public partial class FormDashboard : Form
             _txtMetaKeyRef.Text = NodeRuntimeState.IsV2
                 ? $"owner={NodeRuntimeState.CurrentNodeId}"
                 : $"owner={NodeRuntimeState.CurrentNodeId}";
-        if (_txtMetaSecretKey != null) _txtMetaSecretKey.Text = "---";
+        if (_txtMetaSecretKey != null)
+        {
+            _txtMetaSecretKey.Text = "---";
+            ApplyMetaSecretKeyMask();
+        }
         if (_txtMetaPublicJson != null) _txtMetaPublicJson.Text = "{}";
         if (_lblMetaSignatureBadge != null)
         {
@@ -1658,27 +1694,38 @@ public partial class FormDashboard : Form
             string effectivePassphrase = _txtPassphrase.Text.Trim();
             if (string.Equals(algInfo.Code, "EUCLIDESAFFINE", StringComparison.OrdinalIgnoreCase))
             {
-                bool hasExplicitPair =
-                    !string.IsNullOrWhiteSpace(effectivePassphrase) &&
-                    (effectivePassphrase.StartsWith('{') ||
-                     effectivePassphrase.IndexOfAny(new[] { ',', ';', ':', ' ', '|', '/' }) >= 0);
+                // Igual que el EQ06: el 12 SIEMPRE pide módulo (256/26), multiplicador 'a' y desplazamiento 'b'.
+                // Lo escrito en la clave ("a,b" o "a,b,m") solo se usa para rellenar la ventana.
+                var affineModal = PromptV2SecretsModal(
+                    "EUCLIDESAFFINE",
+                    operation: "forward",
+                    producerNode: NodeRuntimeState.CurrentNodeId,
+                    sourceNode: NodeRuntimeState.CurrentNodeId,
+                    sigValid: true,
+                    prefillSecret: effectivePassphrase);
 
-                if (!hasExplicitPair)
-                {
-                    var affineModal = PromptV2SecretsModal(
-                        "EUCLIDESAFFINE",
-                        operation: "forward",
-                        producerNode: NodeRuntimeState.CurrentNodeId,
-                        sourceNode: NodeRuntimeState.CurrentNodeId,
-                        sigValid: true,
-                        prefillSecret: effectivePassphrase);
+                if (affineModal == null)
+                    return;
 
-                    if (affineModal == null)
-                        return;
+                effectivePassphrase = affineModal.LocalSecretKeyString;
+                _txtPassphrase.Text = effectivePassphrase;
+            }
+            else if (string.Equals(algInfo.Code, "LSBSTEGO", StringComparison.OrdinalIgnoreCase))
+            {
+                // Igual que el EQ06: el 11 pide la contraseña opcional (vacía = sin contraseña).
+                var lsbModal = PromptV2SecretsModal(
+                    "LSBSTEGO",
+                    operation: "forward",
+                    producerNode: NodeRuntimeState.CurrentNodeId,
+                    sourceNode: NodeRuntimeState.CurrentNodeId,
+                    sigValid: true,
+                    prefillSecret: effectivePassphrase);
 
-                    effectivePassphrase = affineModal.LocalSecretKeyString;
-                    _txtPassphrase.Text = effectivePassphrase;
-                }
+                if (lsbModal == null)
+                    return;
+
+                effectivePassphrase = lsbModal.LocalSecretKeyString;
+                _txtPassphrase.Text = effectivePassphrase;
             }
             else if (string.Equals(algInfo.Code, "CAESAR", StringComparison.OrdinalIgnoreCase) &&
                      string.IsNullOrWhiteSpace(effectivePassphrase))
@@ -2684,6 +2731,38 @@ public partial class FormDashboard : Form
         }
     }
 
+    /// <summary>
+    /// Botón "Ver" / "Ocultar" para un campo de clave (como en el panel del EQ06): la clave se escribe oculta
+    /// y solo se muestra cuando el usuario lo pide.
+    /// </summary>
+    internal static NeonButton CreatePeekButton(TextBox target, int height = 32)
+    {
+        var btnPeek = new NeonButton
+        {
+            Text = "👁 Ver",
+            Variant = NeonButtonVariant.Secondary,
+            CornerRadius = 7,
+            Margin = new Padding(6, 0, 0, 0)
+        };
+        btnPeek.FitToText(minWidth: 84, height: height);
+        btnPeek.Click += (_, _) =>
+        {
+            bool show = target.UseSystemPasswordChar;
+            target.UseSystemPasswordChar = !show;
+            btnPeek.Text = show ? "🙈 Ocultar" : "👁 Ver";
+        };
+        return btnPeek;
+    }
+
+    /// <summary>La clave del panel de metadatos se oculta salvo que se pulse "Ver Clave" (los avisos sin clave se ven siempre).</summary>
+    private void ApplyMetaSecretKeyMask()
+    {
+        if (_txtMetaSecretKey == null) return;
+        string t = _txtMetaSecretKey.Text ?? string.Empty;
+        bool isNotice = t == "---" || t.StartsWith("(Sin llave", StringComparison.Ordinal);
+        _txtMetaSecretKey.UseSystemPasswordChar = !_metaSecretKeyRevealed && !isNotice;
+    }
+
     private void HandleCopyActiveSecretKey()
     {
         if (_activeRecord == null)
@@ -2742,6 +2821,7 @@ public partial class FormDashboard : Form
             _txtMetaSecretKey.Text = string.IsNullOrWhiteSpace(cleanKey)
                 ? "(Sin llave local / custodia remota)"
                 : cleanKey;
+            ApplyMetaSecretKeyMask();
         }
 
         try
