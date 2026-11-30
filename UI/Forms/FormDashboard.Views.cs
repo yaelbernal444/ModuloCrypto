@@ -365,6 +365,31 @@ public partial class FormDashboard
             RefreshConsultasGrid();
         };
 
+        // Candado de requestId (como el del EQ06): 🔒 obligatorio / 🔓 opcional
+        var btnRequestId = new NeonButton { Margin = new Padding(0, 2, 8, 2), CornerRadius = 7 };
+        void PaintRequestIdButton()
+        {
+            bool on = RequestIdPolicy.Enabled;
+            btnRequestId.Text = on ? "🔒 requestId: Obligatorio" : "🔓 requestId: Opcional";
+            btnRequestId.Variant = on ? NeonButtonVariant.Success : NeonButtonVariant.Secondary;
+            btnRequestId.FitToText(minWidth: 190, height: 38);
+            btnRequestId.Invalidate();
+        }
+        PaintRequestIdButton();
+        btnRequestId.Click += (_, _) =>
+        {
+            bool turnOn = !RequestIdPolicy.Enabled;
+            RequestIdPolicy.Enabled = turnOn;
+            PaintRequestIdButton();
+            NodeRuntimeState.AddNetworkLog("LOCAL", NodeRuntimeState.CurrentNodeId, "requestId", 200,
+                turnOn ? "requestId obligatorio (candado cerrado)" : "requestId opcional (candado abierto)");
+            HologramDialog.ShowInfo(this,
+                turnOn
+                    ? "requestId OBLIGATORIO.\n\n• Los paquetes que mandes llevarán requestId.\n• Los paquetes que lleguen sin requestId se rechazan con 400 E-MANIFEST."
+                    : "requestId OPCIONAL.\n\n• Se aceptan paquetes con o sin requestId.\n• Tus paquetes nuevos se mandan sin requestId (como antes).",
+                "Candado de requestId");
+        };
+
         btnFlow.Controls.AddRange(new Control[]
         {
             btnAccept,
@@ -373,7 +398,8 @@ public partial class FormDashboard
             btnImportZip,
             btnCleanOrphans,
             btnDeleteSolicitud,
-            btnRefresh
+            btnRefresh,
+            btnRequestId
         });
 
         header.Controls.Add(titleStack, 0, 0);
@@ -527,7 +553,7 @@ public partial class FormDashboard
 
             if (NodeRuntimeState.IsV2)
             {
-                var parsed = V2PacketZipService.ReadPacketZip(ofd.FileName, enforceStrictSignature: true);
+                var parsed = V2PacketZipService.ReadPacketZip(ofd.FileName, enforceStrictSignature: true, enforceRequestIdPolicy: true);
                 File.Copy(ofd.FileName, dest, true);
 
                 using var db = new AppDbContext();
@@ -971,6 +997,36 @@ public partial class FormDashboard
         string LocalSecretKeyString,
         bool RequestDirectRemote = false);
 
+    /// <summary>
+    /// Da a la ventana de parámetros el alto de todos sus campos; si no cabe en la pantalla, usa barra de desplazamiento.
+    /// </summary>
+    private static void FitModalToContent(Form dlg, Control card, Control layout, Control owner)
+    {
+        int innerWidth = Math.Max(layout.MinimumSize.Width, Math.Min(layout.MaximumSize.Width > 0 ? layout.MaximumSize.Width : 580, card.ClientSize.Width - card.Padding.Horizontal));
+        Size pref = layout.GetPreferredSize(new Size(innerWidth, 0));
+        int width = Math.Max(dlg.MinimumSize.Width, Math.Max(pref.Width, innerWidth) + card.Padding.Horizontal + 4);
+        int height = pref.Height + card.Padding.Vertical + 4;
+
+        Rectangle area = Screen.FromControl(owner).WorkingArea;
+        int maxHeight = Math.Max(dlg.MinimumSize.Height, area.Height - 40);
+        if (height > maxHeight)
+        {
+            height = maxHeight;
+            if (card is ScrollableControl sc) sc.AutoScroll = true;
+            width += SystemInformation.VerticalScrollBarWidth;
+        }
+
+        dlg.AutoSize = false;
+        dlg.ClientSize = new Size(width, Math.Max(dlg.MinimumSize.Height, height));
+
+        Rectangle ownerBounds = owner.RectangleToScreen(owner.ClientRectangle);
+        int x = ownerBounds.Left + (ownerBounds.Width - dlg.Width) / 2;
+        int y = ownerBounds.Top + (ownerBounds.Height - dlg.Height) / 2;
+        x = Math.Max(area.Left, Math.Min(x, area.Right - dlg.Width));
+        y = Math.Max(area.Top, Math.Min(y, area.Bottom - dlg.Height));
+        dlg.Location = new Point(x, y);
+    }
+
     private V2SecretsModalResult? PromptV2SecretsModal(
         string algCode,
         string operation,
@@ -1337,6 +1393,22 @@ public partial class FormDashboard
 
             if (normAlg == "EUCLIDESAFFINE")
             {
+                // Si escribieron "a,b" (o "a,b,m") en un solo campo, se reparte en a y b.
+                if (!secDict.ContainsKey("b"))
+                {
+                    string joined = secDict.TryGetValue("a", out var onlyA) ? onlyA : string.Empty;
+                    if (EuclidesAffineStrategy.TryParseAffineParameters(joined, null, isEncrypt: true, out int jA, out int jB, out int jM))
+                    {
+                        secDict["a"] = jA.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        secDict["b"] = jB.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        if (cmbOptionSelector != null && cmbOptionSelector.Enabled && joined.Split(',', ';', ':', ' ', '|', '/').Length >= 3)
+                        {
+                            cmbOptionSelector.SelectedIndex = jM == 26 ? 1 : 0;
+                            optsDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["modulus"] = jM == 26 ? "26" : "256" };
+                        }
+                    }
+                }
+
                 if (!secDict.TryGetValue("a", out var avStr) || !secDict.TryGetValue("b", out var bvStr))
                 {
                     HologramDialog.ShowWarning(dlg, "EUCLIDESAFFINE requiere los dos secretos: multiplicador 'a' y desplazamiento 'b'.", "Parámetros Afín");
@@ -1484,6 +1556,8 @@ public partial class FormDashboard
             }
         };
 
+        // La ventana se ajusta a su contenido (antes se quedaba en 560x260 y cortaba 'b' y el módulo).
+        dlg.Load += (_, _) => FitModalToContent(dlg, card, layout, this);
         return dlg.ShowDialog(this) == DialogResult.OK ? modalResult : null;
     }
 

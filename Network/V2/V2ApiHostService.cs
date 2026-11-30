@@ -280,7 +280,8 @@ public sealed class V2ApiHostService : IAsyncDisposable
                 zipPath,
                 enforceStrictSignature: true,
                 validateTimestamp: true,
-                checkAndRecordReplay: false);
+                checkAndRecordReplay: false,
+                enforceRequestIdPolicy: true);
 
             var manifest = parsed.Manifest;
             nodeHeader = string.IsNullOrWhiteSpace(manifest.SourceNode) ? nodeHeader : manifest.SourceNode;

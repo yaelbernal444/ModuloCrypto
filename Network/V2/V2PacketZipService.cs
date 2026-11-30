@@ -165,7 +165,7 @@ public static class V2PacketZipService
             Version = "2.0",
             PacketType = normalizedPacketType,
             PacketId = packetId,
-            RequestId = string.IsNullOrWhiteSpace(requestId) ? null : requestId.Trim().ToLowerInvariant(),
+            RequestId = RequestIdPolicy.ForOutgoing(requestId)?.Trim().ToLowerInvariant(),
             SourceNode = sourceNode,
             SourceTeam = NodeRuntimeState.TeamNumber,
             SourceIp = NodeRuntimeState.SourceEndpoint,
@@ -256,7 +256,7 @@ public static class V2PacketZipService
             Version = "2.0",
             PacketType = "package",
             PacketId = Guid.NewGuid().ToString("D").ToLowerInvariant(),
-            RequestId = orig.RequestId,
+            RequestId = RequestIdPolicy.ForOutgoing(orig.RequestId)?.Trim().ToLowerInvariant(),
             SourceNode = sourceNode,
             SourceTeam = NodeRuntimeState.TeamNumber,
             SourceIp = NodeRuntimeState.SourceEndpoint,
@@ -324,7 +324,8 @@ public static class V2PacketZipService
         bool enforceStrictSignature = true,
         bool validateTimestamp = false,
         bool checkAndRecordReplay = false,
-        string? customDbPath = null)
+        string? customDbPath = null,
+        bool enforceRequestIdPolicy = false)
     {
         var fileInfo = new FileInfo(zipPath);
         if (!fileInfo.Exists)
@@ -457,6 +458,14 @@ public static class V2PacketZipService
                 (manifest.Operation is not ("forward" or "inverse")))
             {
                 throw new PacketValidationException("E-MANIFEST", 400, "Faltan campos obligatorios o tienen formato inválido en manifest.json.");
+            }
+
+            // Candado de requestId (botón en Solicitudes): encendido = el paquete que llega a la bandeja debe traer requestId
+            if (enforceRequestIdPolicy && RequestIdPolicy.Enabled &&
+                string.Equals(manifest.PacketType, "package", StringComparison.OrdinalIgnoreCase) &&
+                string.IsNullOrWhiteSpace(manifest.RequestId))
+            {
+                throw new PacketValidationException("E-MANIFEST", 400, "Falta requestId en manifest.json (en este nodo el requestId es obligatorio).");
             }
 
             if (!string.Equals(manifest.PacketType, expectedPacketType, StringComparison.OrdinalIgnoreCase))
