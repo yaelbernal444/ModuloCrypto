@@ -7,6 +7,9 @@ namespace ModuloCrypto.Security.Strategies;
 
 internal static class SymmetricKeyHelper
 {
+    public const string DpapiPrefix = "DPAPI:";
+    private static readonly byte[] StorageEntropy = Encoding.UTF8.GetBytes("ModuloCrypto.SecretStorage.DPAPI.v1");
+
     public static readonly string[] NonceAndIvAliases =
     {
         "nonceBase64", "nonce", "ivBase64", "iv", "opt.nonceBase64", "opt.ivBase64"
@@ -22,14 +25,93 @@ internal static class SymmetricKeyHelper
         "keySizeBits", "opt.keySizeBits", "keySize"
     };
 
+    /// <summary>
+    /// Protege opcionalmente un secreto con DPAPI (CurrentUser) añadiendo el prefijo explícito "DPAPI:".
+    /// </summary>
+    public static string ProtectSecretForStorage(string? plainSecret)
+    {
+        if (string.IsNullOrWhiteSpace(plainSecret))
+            return string.Empty;
+
+        string trimmed = plainSecret.Trim();
+        if (trimmed.StartsWith(DpapiPrefix, StringComparison.OrdinalIgnoreCase))
+            return trimmed;
+
+        byte[] plainBytes = Encoding.UTF8.GetBytes(trimmed);
+        try
+        {
+            byte[] protectedBytes = ProtectedData.Protect(plainBytes, StorageEntropy, DataProtectionScope.CurrentUser);
+            return DpapiPrefix + Convert.ToBase64String(protectedBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plainBytes);
+        }
+    }
+
+    /// <summary>
+    /// Desprotege un secreto si tiene el prefijo "DPAPI:" y limpia comillas/espacios accidentales.
+    /// Garantiza que nunca se pase una cadena "DPAPI:..." directamente como llave a AESGCM o DES.
+    /// </summary>
+    public static string UnprotectSecretFromStorage(string? storedSecret)
+    {
+        if (string.IsNullOrWhiteSpace(storedSecret))
+            return string.Empty;
+
+        string trimmed = StripWrappingQuotes(storedSecret.Trim());
+        if (!trimmed.StartsWith(DpapiPrefix, StringComparison.OrdinalIgnoreCase))
+            return trimmed;
+
+        string b64Payload = trimmed[DpapiPrefix.Length..].Trim();
+        if (!TryDecodeFlexibleBase64(b64Payload, out byte[] protectedBytes))
+            return trimmed;
+
+        byte[]? plainBytes = null;
+        try
+        {
+            plainBytes = ProtectedData.Unprotect(protectedBytes, StorageEntropy, DataProtectionScope.CurrentUser);
+            return StripWrappingQuotes(Encoding.UTF8.GetString(plainBytes).Trim());
+        }
+        catch
+        {
+            return trimmed;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(protectedBytes);
+            if (plainBytes != null)
+                CryptographicOperations.ZeroMemory(plainBytes);
+        }
+    }
+
+    public static string SanitizeSecretInput(string? rawInput)
+    {
+        if (string.IsNullOrWhiteSpace(rawInput))
+            return string.Empty;
+
+        return UnprotectSecretFromStorage(rawInput);
+    }
+
+    private static string StripWrappingQuotes(string s)
+    {
+        while (s.Length >= 2 &&
+               ((s[0] == '"' && s[^1] == '"') ||
+                (s[0] == '\'' && s[^1] == '\'')))
+        {
+            s = s[1..^1].Trim();
+        }
+        return s;
+    }
+
     public static bool TryDecodeFlexibleBase64(string? input, out byte[] bytes)
     {
         bytes = Array.Empty<byte>();
         if (string.IsNullOrWhiteSpace(input)) return false;
 
-        string cleaned = input.Trim()
+        string cleaned = StripWrappingQuotes(input.Trim())
             .Replace("\r", "", StringComparison.Ordinal)
             .Replace("\n", "", StringComparison.Ordinal)
+            .Replace("\t", "", StringComparison.Ordinal)
             .Replace(" ", "", StringComparison.Ordinal)
             .Replace('-', '+')
             .Replace('_', '/');
@@ -50,15 +132,73 @@ internal static class SymmetricKeyHelper
         }
     }
 
+    /// <summary>
+    /// Verifica si una cadena representa una llave Base64 canónica del tamaño exacto (16/32 B en AES, 8 B en DES, 24 B en 3DES),
+    /// evitando confundir palabras ASCII de 11 caracteres en DES con Base64 sin padding.
+    /// </summary>
+    public static bool TryDecodeExactKeyBase64(string? input, int expectedBytes, bool allowAes128, out byte[] keyBytes)
+    {
+        keyBytes = Array.Empty<byte>();
+        if (string.IsNullOrWhiteSpace(input))
+            return false;
+
+        string cleaned = StripWrappingQuotes(input.Trim())
+            .Replace("\r", "", StringComparison.Ordinal)
+            .Replace("\n", "", StringComparison.Ordinal)
+            .Replace("\t", "", StringComparison.Ordinal)
+            .Replace(" ", "", StringComparison.Ordinal);
+
+        bool IsTargetLen(int len) => len == expectedBytes || (allowAes128 && len is 16 or 32);
+
+        // 1. Base64 estándar con longitud múltiplo de 4 (p. ej. 12 chars con '=' para 8 B, 24 chars con '==' para 16 B, 32 chars para 24 B, 44 chars con '=' para 32 B)
+        if (cleaned.Length % 4 == 0 && KeyInputParser.TryDecodeBase64Strict(cleaned, out byte[] strictBytes))
+        {
+            if (IsTargetLen(strictBytes.Length))
+            {
+                // Si no tiene '=', '+' ni '/' y mide exactamente 8, 16, 24 o 32 chars ASCII, es una passphrase de texto de longitud exacta, no Base64
+                bool looksPlainWordOfKeySize =
+                    !KeyInputParser.HasExplicitBase64Markers(cleaned) &&
+                    (cleaned.Length == expectedBytes || (allowAes128 && cleaned.Length is 16 or 32));
+                if (!looksPlainWordOfKeySize)
+                {
+                    keyBytes = strictBytes;
+                    return true;
+                }
+            }
+            CryptographicOperations.ZeroMemory(strictBytes);
+        }
+
+        // 2. Base64 URL-safe o sin padding '=' para llaves de longitud canónica (11 chars con marcadores, 22 chars para 16 B, 32 chars para 24 B, 43 chars para 32 B)
+        bool hasBase64UrlOrMarkers =
+            cleaned.Contains('=') || cleaned.Contains('+') || cleaned.Contains('/') ||
+            cleaned.Contains('-') || cleaned.Contains('_');
+
+        if ((hasBase64UrlOrMarkers || cleaned.Length is 22 or 43) &&
+            TryDecodeFlexibleBase64(cleaned, out byte[] flexBytes))
+        {
+            if (IsTargetLen(flexBytes.Length))
+            {
+                keyBytes = flexBytes;
+                return true;
+            }
+            CryptographicOperations.ZeroMemory(flexBytes);
+        }
+
+        return false;
+    }
+
     public static bool TryDecodeHex(string? input, out byte[] bytes)
     {
         bytes = Array.Empty<byte>();
         if (string.IsNullOrWhiteSpace(input)) return false;
 
-        string cleaned = input.Trim()
+        string cleaned = StripWrappingQuotes(input.Trim())
             .Replace(" ", "", StringComparison.Ordinal)
             .Replace(":", "", StringComparison.Ordinal)
             .Replace("-", "", StringComparison.Ordinal);
+
+        if (cleaned.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            cleaned = cleaned[2..];
 
         if (cleaned.Length == 0 || (cleaned.Length % 2) != 0)
             return false;
@@ -170,12 +310,13 @@ internal static class SymmetricKeyHelper
 
     /// <summary>
     /// Construye la lista ordenada de candidatos de AAD para descifrado tolerante en AESGCM y CHACHA20:
-    /// 1. Encoding.UTF8.GetBytes(packetId) (Estándar v2.0 oficial — prioridad 1)
-    /// 2. Array.Empty&lt;byte&gt;() (Paquetes cifrados sin AAD o modo local de terceros)
-    /// 3. Encoding.UTF8.GetBytes(requestId) (si existe requestId)
-    /// 4. Encoding.UTF8.GetBytes(packetId.ToUpperInvariant()) (si algún equipo serializó el UUID en mayúsculas)
+    /// 1. Encoding.UTF8.GetBytes(context.PacketId) (Estándar v2.0 oficial — prioridad 1)
+    /// 2. Array.Empty&lt;byte&gt;() (Paquetes cifrados sin AAD o modo v1/v3-local)
+    /// 3. Encoding.UTF8.GetBytes(context.RequestId) (si existe requestId)
+    /// 4. Encoding.UTF8.GetBytes(context.PacketId.ToUpperInvariant()) / ToLowerInvariant()
+    /// 5. UUID original extraído de KeyId (EQxx:&lt;uuid&gt;) o publicParameters["keyId"] tras reenvíos §9.6
     /// </summary>
-    public static List<byte[]> BuildCandidateAads(DecryptionContext? context)
+    public static List<byte[]> BuildCandidateAads(CryptoExecutionContext? context, string? publicParametersJson = null)
     {
         var list = new List<byte[]>();
 
@@ -183,6 +324,22 @@ internal static class SymmetricKeyHelper
         {
             if (!list.Any(existing => existing.AsSpan().SequenceEqual(candidate)))
                 list.Add(candidate);
+        }
+
+        void AddUuidVariants(string? rawId)
+        {
+            if (string.IsNullOrWhiteSpace(rawId)) return;
+            string clean = rawId.Trim();
+            int colonIdx = clean.IndexOf(':');
+            if (colonIdx >= 0 && colonIdx + 1 < clean.Length)
+                clean = clean[(colonIdx + 1)..].Trim();
+
+            if (clean.Length > 0)
+            {
+                AddUnique(Encoding.UTF8.GetBytes(clean));
+                AddUnique(Encoding.UTF8.GetBytes(clean.ToLowerInvariant()));
+                AddUnique(Encoding.UTF8.GetBytes(clean.ToUpperInvariant()));
+            }
         }
 
         string? packetId = context?.PacketId?.Trim();
@@ -202,16 +359,20 @@ internal static class SymmetricKeyHelper
             AddUnique(Encoding.UTF8.GetBytes(packetId.ToLowerInvariant()));
         }
 
+        AddUuidVariants(context?.KeyId);
+        string jsonKeyId = TryGetAnyJsonString(publicParametersJson, "keyId", "packetId", "_packetId");
+        AddUuidVariants(jsonKeyId);
+
         return list;
     }
 
     /// <summary>
-    /// Construye la lista deduplicada de llaves candidatas del tamaño requerido en orden de prioridad:
-    /// 1. Base64 estándar o URL-safe (si decodifica exactamente a requiredBytes, o 16/32 B en AESGCM)
-    /// 2. Hexadecimal (si trimmed.Length == requiredBytes * 2 y decodifica a requiredBytes)
-    /// 3. Bytes UTF-8 directos (si Encoding.UTF8.GetBytes(trimmed).Length == requiredBytes)
-    /// 4. SHA-256 de la cadena UTF-8 (recortado a requiredBytes)
-    /// 5. HKDF-SHA256 (sin salt, info = etiqueta del algoritmo, tanto sobre UTF-8 como sobre bytes Base64 decodificados).
+    /// Construye la lista deduplicada de llaves candidatas del tamaño requerido (y 16+32 B en AESGCM) en orden de prioridad:
+    /// 1. Base64 estándar o URL-safe (16 o 32 B en AESGCM; 8 B en DES; 16/24 B en 3DES; 32 B en CHACHA20)
+    /// 2. Hexadecimal (con o sin espacios/':')
+    /// 3. Bytes UTF-8 directos si miden exactamente el tamaño de llave
+    /// 4. SHA-256 de la cadena UTF-8 (32 B y 16 B en AESGCM; requiredBytes en el resto)
+    /// 5. HKDF-SHA256 (info="AESGCM-KEY", info="", etc.) tanto sobre UTF-8 como sobre bytes Base64 decodificados.
     /// </summary>
     public static List<byte[]> BuildCandidateKeys(string? input, int requiredBytes, string algorithmCode)
     {
@@ -219,10 +380,14 @@ internal static class SymmetricKeyHelper
         bool isAesGcm = string.Equals(algorithmCode, "AESGCM", StringComparison.OrdinalIgnoreCase);
         bool isTripleDes = string.Equals(algorithmCode, "TRIPLEDES", StringComparison.OrdinalIgnoreCase);
 
+        int[] targetSizes = isAesGcm
+            ? (requiredBytes == 16 ? new[] { 16, 32 } : new[] { 32, 16 })
+            : new[] { requiredBytes };
+
         bool IsAcceptedLen(int len) =>
             len == requiredBytes ||
             (isAesGcm && len is 16 or 32) ||
-            (isTripleDes && len == 16);
+            (isTripleDes && len is 16 or 24);
 
         void AddCandidate(byte[]? keyBytes)
         {
@@ -248,19 +413,26 @@ internal static class SymmetricKeyHelper
             }
         }
 
-        if (string.IsNullOrWhiteSpace(input))
+        string trimmed = SanitizeSecretInput(input);
+        if (string.IsNullOrWhiteSpace(trimmed))
         {
             candidates.Add(new byte[requiredBytes]);
             return candidates;
         }
 
-        string trimmed = input.Trim();
         byte[] utf8Bytes = Encoding.UTF8.GetBytes(trimmed);
         byte[]? decodedB64 = null;
 
         try
         {
-            // Prioridad 1: Base64 estándar o URL-safe del tamaño exacto
+            // Prioridad 1: Base64 exacto / canónico
+            if (TryDecodeExactKeyBase64(trimmed, requiredBytes, isAesGcm, out byte[] exactB64))
+            {
+                AddCandidate(exactB64);
+                CryptographicOperations.ZeroMemory(exactB64);
+            }
+
+            // Prioridad 1b: Base64 flexible (URL-safe o sin padding)
             if (TryDecodeFlexibleBase64(trimmed, out byte[] b64))
             {
                 decodedB64 = b64;
@@ -270,7 +442,7 @@ internal static class SymmetricKeyHelper
                 }
             }
 
-            // Prioridad 2: Hexadecimal del tamaño exacto
+            // Prioridad 2: Hexadecimal del tamaño exacto (con o sin espacios/':')
             if (TryDecodeHex(trimmed, out byte[] hexBytes))
             {
                 if (IsAcceptedLen(hexBytes.Length))
@@ -280,43 +452,50 @@ internal static class SymmetricKeyHelper
                 CryptographicOperations.ZeroMemory(hexBytes);
             }
 
-            // Prioridad 3: Bytes UTF-8 directos si miden exactamente requiredBytes (o 16 B en 3DES)
+            // Prioridad 3: Bytes UTF-8 directos si miden 16/32 B (AESGCM), 8 B (DES) o 16/24 B (3DES)
             if (IsAcceptedLen(utf8Bytes.Length))
             {
                 AddCandidate(utf8Bytes);
             }
 
-            // Prioridad 4: SHA-256 de la cadena UTF-8 recortado a requiredBytes
+            // Prioridad 4: SHA-256 de la cadena UTF-8 (para ambos tamaños objetivo en AESGCM)
             byte[] sha256Full = SHA256.HashData(utf8Bytes);
-            AddCandidate(sha256Full[..requiredBytes]);
-            if (isAesGcm && requiredBytes == 32)
+            foreach (int sz in targetSizes)
             {
-                AddCandidate(sha256Full[..16]);
+                if (sz <= sha256Full.Length)
+                    AddCandidate(sha256Full[..sz]);
             }
             CryptographicOperations.ZeroMemory(sha256Full);
 
             // Si Base64 decodificó a otra longitud distinta, probar también SHA-256 sobre esos bytes crudos
-            if (decodedB64 is { Length: > 0 } && decodedB64.Length != requiredBytes)
+            if (decodedB64 is { Length: > 0 })
             {
                 byte[] shaFromB64 = SHA256.HashData(decodedB64);
-                AddCandidate(shaFromB64[..requiredBytes]);
+                foreach (int sz in targetSizes)
+                {
+                    if (sz <= shaFromB64.Length)
+                        AddCandidate(shaFromB64[..sz]);
+                }
                 CryptographicOperations.ZeroMemory(shaFromB64);
             }
 
-            // Prioridad 5: HKDF-SHA256 (sin salt, info = etiqueta del algoritmo) sobre UTF-8 y sobre Base64 decodificado
+            // Prioridad 5: HKDF-SHA256 (sin salt, info = etiquetas del algoritmo e info = "") sobre UTF-8 y sobre Base64 decodificado
             string[] hkdfLabels = GetHkdfLabelsForAlgorithm(algorithmCode);
-            foreach (string label in hkdfLabels)
+            foreach (int sz in targetSizes)
             {
-                byte[] infoBytes = Encoding.UTF8.GetBytes(label);
-                byte[] hkdfUtf8 = HKDF.DeriveKey(HashAlgorithmName.SHA256, utf8Bytes, requiredBytes, salt: null, info: infoBytes);
-                AddCandidate(hkdfUtf8);
-                CryptographicOperations.ZeroMemory(hkdfUtf8);
-
-                if (decodedB64 is { Length: > 0 })
+                foreach (string label in hkdfLabels)
                 {
-                    byte[] hkdfB64 = HKDF.DeriveKey(HashAlgorithmName.SHA256, decodedB64, requiredBytes, salt: null, info: infoBytes);
-                    AddCandidate(hkdfB64);
-                    CryptographicOperations.ZeroMemory(hkdfB64);
+                    byte[] infoBytes = Encoding.UTF8.GetBytes(label);
+                    byte[] hkdfUtf8 = HKDF.DeriveKey(HashAlgorithmName.SHA256, utf8Bytes, sz, salt: null, info: infoBytes);
+                    AddCandidate(hkdfUtf8);
+                    CryptographicOperations.ZeroMemory(hkdfUtf8);
+
+                    if (decodedB64 is { Length: > 0 })
+                    {
+                        byte[] hkdfB64 = HKDF.DeriveKey(HashAlgorithmName.SHA256, decodedB64, sz, salt: null, info: infoBytes);
+                        AddCandidate(hkdfB64);
+                        CryptographicOperations.ZeroMemory(hkdfB64);
+                    }
                 }
             }
         }
@@ -335,16 +514,16 @@ internal static class SymmetricKeyHelper
 
     public static byte[] ResolveStrictEmissionKey(string? optionalPassphrase, int defaultRequiredBytes, bool allowAes128 = false)
     {
-        if (string.IsNullOrWhiteSpace(optionalPassphrase))
-            return RandomNumberGenerator.GetBytes(defaultRequiredBytes);
-
-        string trimmed = optionalPassphrase.Trim();
-        if (TryDecodeFlexibleBase64(trimmed, out byte[] b64))
+        string trimmed = SanitizeSecretInput(optionalPassphrase);
+        if (string.IsNullOrWhiteSpace(trimmed))
         {
-            if (b64.Length == defaultRequiredBytes || (allowAes128 && b64.Length == 16))
-                return b64;
-            CryptographicOperations.ZeroMemory(b64);
+            if (defaultRequiredBytes == 8)
+                return GenerateNonWeakDesKey();
+            return RandomNumberGenerator.GetBytes(defaultRequiredBytes);
         }
+
+        if (TryDecodeExactKeyBase64(trimmed, defaultRequiredBytes, allowAes128, out byte[] exactB64))
+            return exactB64;
 
         if (TryDecodeHex(trimmed, out byte[] hex))
         {
@@ -375,6 +554,29 @@ internal static class SymmetricKeyHelper
         }
     }
 
+    public static byte[] GenerateNonWeakDesKey()
+    {
+        using var des = DES.Create();
+        byte[] candidate;
+        do
+        {
+            des.GenerateKey();
+            candidate = des.Key;
+        }
+        while (DES.IsWeakKey(candidate) || DES.IsSemiWeakKey(candidate));
+        return candidate;
+    }
+
+    public static void EnsureValidDesKeyInPlace(byte[] key8)
+    {
+        if (key8.Length != 8) return;
+        if (DES.IsWeakKey(key8) || DES.IsSemiWeakKey(key8))
+        {
+            key8[0] ^= 0x55;
+            key8[7] ^= 0xAA;
+        }
+    }
+
     public static void ZeroCandidateKeys(List<byte[]>? candidates)
     {
         if (candidates == null) return;
@@ -388,11 +590,11 @@ internal static class SymmetricKeyHelper
     private static string[] GetHkdfLabelsForAlgorithm(string algorithmCode) =>
         algorithmCode.ToUpperInvariant() switch
         {
-            "AESGCM" => new[] { "AESGCM-KEY", "AES-GCM", "AES256-GCM" },
-            "CHACHA20" => new[] { "CHACHA20-KEY", "CHACHA20-POLY1305" },
-            "DES" => new[] { "DES56:KEY", "DES-KEY" },
-            "TRIPLEDES" => new[] { "TRIPLEDES:KEY", "3DES-KEY" },
-            _ => new[] { $"{algorithmCode.ToUpperInvariant()}-KEY" }
+            "AESGCM" => new[] { "AESGCM-KEY", "", "AES-GCM", "AES256-GCM" },
+            "CHACHA20" => new[] { "CHACHA20-KEY", "", "CHACHA20-POLY1305" },
+            "DES" => new[] { "DES56:KEY", "DES-KEY", "" },
+            "TRIPLEDES" => new[] { "TRIPLEDES:KEY", "3DES-KEY", "" },
+            _ => new[] { $"{algorithmCode.ToUpperInvariant()}-KEY", "" }
         };
 }
 
@@ -408,9 +610,12 @@ public sealed class AesGcmStrategy : ICryptoStrategy
     };
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
-        => Encrypt(plainBytes, optionalPassphrase, packetId: null);
+        => Encrypt(plainBytes, optionalPassphrase, context: null);
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase, string? packetId)
+        => Encrypt(plainBytes, optionalPassphrase, new CryptoExecutionContext(PacketId: packetId));
+
+    public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase, CryptoExecutionContext? context)
     {
         byte[] key = SymmetricKeyHelper.ResolveStrictEmissionKey(optionalPassphrase, defaultRequiredBytes: 32, allowAes128: true);
         try
@@ -418,6 +623,7 @@ public sealed class AesGcmStrategy : ICryptoStrategy
             byte[] nonce = RandomNumberGenerator.GetBytes(12);
             byte[] cipher = new byte[plainBytes.Length];
             byte[] tag = new byte[16];
+            string? packetId = context?.PacketId;
             byte[] aad = !string.IsNullOrWhiteSpace(packetId)
                 ? Encoding.UTF8.GetBytes(packetId.Trim())
                 : Array.Empty<byte>();
@@ -454,19 +660,26 @@ public sealed class AesGcmStrategy : ICryptoStrategy
     }
 
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
-        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, context: null);
+        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, (CryptoExecutionContext?)null);
 
     public CryptoOperationResult Decrypt(
         byte[] cipherBytes,
         string secretKeyBase64,
         string publicParametersJson,
         DecryptionContext? context)
+        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, context?.ToExecutionContext());
+
+    public CryptoOperationResult Decrypt(
+        byte[] cipherBytes,
+        string secretKeyOrPassphrase,
+        string publicParametersJson,
+        CryptoExecutionContext? context)
     {
         string keySizeStr = SymmetricKeyHelper.TryGetAnyJsonString(publicParametersJson, SymmetricKeyHelper.KeySizeAliases);
         int requiredKeyBytes = string.Equals(keySizeStr, "128", StringComparison.OrdinalIgnoreCase) ? 16 : 32;
 
-        var candidateKeys = SymmetricKeyHelper.BuildCandidateKeys(secretKeyBase64, requiredKeyBytes, Info.Code);
-        var candidateAads = SymmetricKeyHelper.BuildCandidateAads(context);
+        var candidateKeys = SymmetricKeyHelper.BuildCandidateKeys(secretKeyOrPassphrase, requiredKeyBytes, Info.Code);
+        var candidateAads = SymmetricKeyHelper.BuildCandidateAads(context, publicParametersJson);
 
         try
         {
@@ -483,6 +696,9 @@ public sealed class AesGcmStrategy : ICryptoStrategy
                 Exception? lastAuthEx = null;
                 foreach (byte[] keyCandidate in candidateKeys)
                 {
+                    if (keyCandidate.Length is not (16 or 32))
+                        continue;
+
                     using var aes = new AesGcm(keyCandidate, 16);
                     foreach (byte[] aadCandidate in candidateAads)
                     {
@@ -498,9 +714,9 @@ public sealed class AesGcmStrategy : ICryptoStrategy
                             {
                                 AlgorithmCode = Info.Code,
                                 OutputBytes = plain,
-                                SecretKeyBase64 = secretKeyBase64,
+                                SecretKeyBase64 = Convert.ToBase64String(keyCandidate),
                                 PublicParametersJson = publicParametersJson,
-                                Summary = $"AES-GCM autenticado y descifrado ({plain.Length} bytes)."
+                                Summary = $"AES-{keyCandidate.Length * 8}-GCM autenticado y descifrado ({plain.Length} bytes)."
                             };
                         }
                         catch (Exception ex)
@@ -511,7 +727,7 @@ public sealed class AesGcmStrategy : ICryptoStrategy
                 }
 
                 throw new CryptographicException(
-                    "Falló la autenticación del tag AES-GCM con todas las variantes de llave y candidatos de AAD.",
+                    "Falló la autenticación del tag AES-GCM con todas las variantes de llave (128/256 bits) y candidatos de AAD.",
                     lastAuthEx);
             }
 
@@ -521,6 +737,9 @@ public sealed class AesGcmStrategy : ICryptoStrategy
 
             foreach (byte[] keyCandidate in candidateKeys)
             {
+                if (keyCandidate.Length is not (16 or 32))
+                    continue;
+
                 using var aesFallback = new AesGcm(keyCandidate, 16);
                 foreach (byte[] aadCandidate in candidateAads)
                 {
@@ -539,7 +758,7 @@ public sealed class AesGcmStrategy : ICryptoStrategy
                         {
                             AlgorithmCode = Info.Code,
                             OutputBytes = plainA,
-                            SecretKeyBase64 = secretKeyBase64,
+                            SecretKeyBase64 = Convert.ToBase64String(keyCandidate),
                             PublicParametersJson = publicParametersJson,
                             Summary = $"AES-GCM (formato empaquetado nonce+tag+cipher) descifrado ({plainA.Length} bytes)."
                         };
@@ -561,7 +780,7 @@ public sealed class AesGcmStrategy : ICryptoStrategy
                         {
                             AlgorithmCode = Info.Code,
                             OutputBytes = plainB,
-                            SecretKeyBase64 = secretKeyBase64,
+                            SecretKeyBase64 = Convert.ToBase64String(keyCandidate),
                             PublicParametersJson = publicParametersJson,
                             Summary = $"AES-GCM (formato empaquetado nonce+cipher+tag) descifrado ({plainB.Length} bytes)."
                         };
@@ -591,6 +810,9 @@ public sealed class DesStrategy : ICryptoStrategy
     };
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
+        => Encrypt(plainBytes, optionalPassphrase, (CryptoExecutionContext?)null);
+
+    public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase, CryptoExecutionContext? context)
     {
         using var des = DES.Create();
         des.Mode = CipherMode.CBC;
@@ -598,16 +820,9 @@ public sealed class DesStrategy : ICryptoStrategy
         byte[]? rawKey = null;
         try
         {
-            if (!string.IsNullOrWhiteSpace(optionalPassphrase))
-            {
-                rawKey = SymmetricKeyHelper.ResolveStrictEmissionKey(optionalPassphrase, defaultRequiredBytes: 8);
-                des.Key = rawKey;
-            }
-            else
-            {
-                des.GenerateKey();
-                rawKey = des.Key;
-            }
+            rawKey = SymmetricKeyHelper.ResolveStrictEmissionKey(optionalPassphrase, defaultRequiredBytes: 8);
+            SymmetricKeyHelper.EnsureValidDesKeyInPlace(rawKey);
+            des.Key = rawKey;
             des.GenerateIV();
 
             byte[] cipher = des.EncryptCbc(plainBytes, des.IV, PaddingMode.PKCS7);
@@ -636,15 +851,22 @@ public sealed class DesStrategy : ICryptoStrategy
     }
 
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
-        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, context: null);
+        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, (CryptoExecutionContext?)null);
 
     public CryptoOperationResult Decrypt(
         byte[] cipherBytes,
         string secretKeyBase64,
         string publicParametersJson,
         DecryptionContext? context)
+        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, context?.ToExecutionContext());
+
+    public CryptoOperationResult Decrypt(
+        byte[] cipherBytes,
+        string secretKeyOrPassphrase,
+        string publicParametersJson,
+        CryptoExecutionContext? context)
     {
-        var candidateKeys = SymmetricKeyHelper.BuildCandidateKeys(secretKeyBase64, 8, Info.Code);
+        var candidateKeys = SymmetricKeyHelper.BuildCandidateKeys(secretKeyOrPassphrase, 8, Info.Code);
         try
         {
             byte[] iv;
@@ -669,17 +891,20 @@ public sealed class DesStrategy : ICryptoStrategy
             foreach (byte[] keyCandidate in candidateKeys)
             {
                 if (keyCandidate.Length != 8) continue;
+
+                byte[] effectiveKey = keyCandidate.ToArray();
                 try
                 {
+                    SymmetricKeyHelper.EnsureValidDesKeyInPlace(effectiveKey);
                     using var des = DES.Create();
-                    des.Key = keyCandidate;
+                    des.Key = effectiveKey;
                     byte[] plain = des.DecryptCbc(actualCipher, iv, PaddingMode.PKCS7);
 
                     return new CryptoOperationResult
                     {
                         AlgorithmCode = Info.Code,
                         OutputBytes = plain,
-                        SecretKeyBase64 = secretKeyBase64,
+                        SecretKeyBase64 = Convert.ToBase64String(effectiveKey),
                         PublicParametersJson = publicParametersJson,
                         Summary = $"DES 56-bit descifrado ({plain.Length} bytes)."
                     };
@@ -687,6 +912,10 @@ public sealed class DesStrategy : ICryptoStrategy
                 catch (Exception ex)
                 {
                     lastEx = ex;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(effectiveKey);
                 }
             }
 
@@ -711,6 +940,9 @@ public sealed class TripleDesStrategy : ICryptoStrategy
     };
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
+        => Encrypt(plainBytes, optionalPassphrase, (CryptoExecutionContext?)null);
+
+    public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase, CryptoExecutionContext? context)
     {
         using var tdes = TripleDES.Create();
         tdes.Mode = CipherMode.CBC;
@@ -721,12 +953,21 @@ public sealed class TripleDesStrategy : ICryptoStrategy
             if (!string.IsNullOrWhiteSpace(optionalPassphrase))
             {
                 rawKey = SymmetricKeyHelper.ResolveStrictEmissionKey(optionalPassphrase, defaultRequiredBytes: 24);
+                if (TripleDES.IsWeakKey(rawKey))
+                {
+                    rawKey[0] ^= 0x55;
+                    rawKey[23] ^= 0xAA;
+                }
                 tdes.Key = rawKey;
             }
             else
             {
-                tdes.GenerateKey();
-                rawKey = tdes.Key;
+                do
+                {
+                    tdes.GenerateKey();
+                    rawKey = tdes.Key;
+                }
+                while (TripleDES.IsWeakKey(rawKey));
             }
             tdes.GenerateIV();
 
@@ -754,15 +995,22 @@ public sealed class TripleDesStrategy : ICryptoStrategy
     }
 
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
-        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, context: null);
+        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, (CryptoExecutionContext?)null);
 
     public CryptoOperationResult Decrypt(
         byte[] cipherBytes,
         string secretKeyBase64,
         string publicParametersJson,
         DecryptionContext? context)
+        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, context?.ToExecutionContext());
+
+    public CryptoOperationResult Decrypt(
+        byte[] cipherBytes,
+        string secretKeyOrPassphrase,
+        string publicParametersJson,
+        CryptoExecutionContext? context)
     {
-        var candidateKeys = SymmetricKeyHelper.BuildCandidateKeys(secretKeyBase64, 24, Info.Code);
+        var candidateKeys = SymmetricKeyHelper.BuildCandidateKeys(secretKeyOrPassphrase, 24, Info.Code);
         try
         {
             byte[] iv;
@@ -787,17 +1035,24 @@ public sealed class TripleDesStrategy : ICryptoStrategy
             foreach (byte[] keyCandidate in candidateKeys)
             {
                 if (keyCandidate.Length != 24) continue;
+
+                byte[] effectiveKey = keyCandidate.ToArray();
                 try
                 {
+                    if (TripleDES.IsWeakKey(effectiveKey))
+                    {
+                        effectiveKey[0] ^= 0x55;
+                        effectiveKey[23] ^= 0xAA;
+                    }
                     using var tdes = TripleDES.Create();
-                    tdes.Key = keyCandidate;
+                    tdes.Key = effectiveKey;
                     byte[] plain = tdes.DecryptCbc(actualCipher, iv, PaddingMode.PKCS7);
 
                     return new CryptoOperationResult
                     {
                         AlgorithmCode = Info.Code,
                         OutputBytes = plain,
-                        SecretKeyBase64 = secretKeyBase64,
+                        SecretKeyBase64 = Convert.ToBase64String(effectiveKey),
                         PublicParametersJson = publicParametersJson,
                         Summary = $"Triple DES descifrado ({plain.Length} bytes)."
                     };
@@ -805,6 +1060,10 @@ public sealed class TripleDesStrategy : ICryptoStrategy
                 catch (Exception ex)
                 {
                     lastEx = ex;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(effectiveKey);
                 }
             }
 
@@ -829,9 +1088,12 @@ public sealed class ChaCha20Strategy : ICryptoStrategy
     };
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
-        => Encrypt(plainBytes, optionalPassphrase, packetId: null);
+        => Encrypt(plainBytes, optionalPassphrase, (CryptoExecutionContext?)null);
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase, string? packetId)
+        => Encrypt(plainBytes, optionalPassphrase, new CryptoExecutionContext(PacketId: packetId));
+
+    public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase, CryptoExecutionContext? context)
     {
         byte[] key = SymmetricKeyHelper.ResolveStrictEmissionKey(optionalPassphrase, defaultRequiredBytes: 32);
         try
@@ -839,6 +1101,7 @@ public sealed class ChaCha20Strategy : ICryptoStrategy
             byte[] nonce = RandomNumberGenerator.GetBytes(12);
             byte[] cipher = new byte[plainBytes.Length];
             byte[] tag = new byte[16];
+            string? packetId = context?.PacketId;
             byte[] aad = !string.IsNullOrWhiteSpace(packetId)
                 ? Encoding.UTF8.GetBytes(packetId.Trim())
                 : Array.Empty<byte>();
@@ -879,16 +1142,23 @@ public sealed class ChaCha20Strategy : ICryptoStrategy
     }
 
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
-        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, context: null);
+        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, (CryptoExecutionContext?)null);
 
     public CryptoOperationResult Decrypt(
         byte[] cipherBytes,
         string secretKeyBase64,
         string publicParametersJson,
         DecryptionContext? context)
+        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, context?.ToExecutionContext());
+
+    public CryptoOperationResult Decrypt(
+        byte[] cipherBytes,
+        string secretKeyOrPassphrase,
+        string publicParametersJson,
+        CryptoExecutionContext? context)
     {
-        var candidateKeys = SymmetricKeyHelper.BuildCandidateKeys(secretKeyBase64, 32, Info.Code);
-        var candidateAads = SymmetricKeyHelper.BuildCandidateAads(context);
+        var candidateKeys = SymmetricKeyHelper.BuildCandidateKeys(secretKeyOrPassphrase, 32, Info.Code);
+        var candidateAads = SymmetricKeyHelper.BuildCandidateAads(context, publicParametersJson);
 
         try
         {
@@ -916,7 +1186,7 @@ public sealed class ChaCha20Strategy : ICryptoStrategy
                             {
                                 AlgorithmCode = Info.Code,
                                 OutputBytes = plain,
-                                SecretKeyBase64 = secretKeyBase64,
+                                SecretKeyBase64 = Convert.ToBase64String(keyCandidate),
                                 PublicParametersJson = publicParametersJson,
                                 Summary = $"ChaCha20-Poly1305 autenticado y descifrado ({plain.Length} bytes)."
                             };
@@ -948,7 +1218,7 @@ public sealed class ChaCha20Strategy : ICryptoStrategy
                         {
                             AlgorithmCode = Info.Code,
                             OutputBytes = plainA,
-                            SecretKeyBase64 = secretKeyBase64,
+                            SecretKeyBase64 = Convert.ToBase64String(keyCandidate),
                             PublicParametersJson = publicParametersJson,
                             Summary = $"ChaCha20-Poly1305 (formato empaquetado nonce+tag+cipher) descifrado ({plainA.Length} bytes)."
                         };
@@ -965,7 +1235,7 @@ public sealed class ChaCha20Strategy : ICryptoStrategy
                         {
                             AlgorithmCode = Info.Code,
                             OutputBytes = plainB,
-                            SecretKeyBase64 = secretKeyBase64,
+                            SecretKeyBase64 = Convert.ToBase64String(keyCandidate),
                             PublicParametersJson = publicParametersJson,
                             Summary = $"ChaCha20-Poly1305 (formato empaquetado nonce+cipher+tag) descifrado ({plainB.Length} bytes)."
                         };

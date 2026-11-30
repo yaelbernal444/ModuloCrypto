@@ -9,6 +9,9 @@ namespace ModuloCrypto.Network.V2;
 /// </summary>
 public sealed class V2CryptoForwardRequest
 {
+    [JsonPropertyName("version")]
+    public string Version { get; set; } = "2.0";
+
     [JsonPropertyName("requestId")]
     public string RequestId { get; set; } = Guid.NewGuid().ToString("D").ToLowerInvariant();
 
@@ -19,7 +22,6 @@ public sealed class V2CryptoForwardRequest
     public string RequesterNode { get; set; } = "EQ01";
 
     [JsonPropertyName("targetNode")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? TargetNode { get; set; }
 
     [JsonPropertyName("algorithmCode")]
@@ -29,15 +31,12 @@ public sealed class V2CryptoForwardRequest
     public string Operation { get; set; } = "forward";
 
     [JsonPropertyName("originalFileName")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? OriginalFileName { get; set; }
 
     [JsonPropertyName("originalExtension")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? OriginalExtension { get; set; }
 
     [JsonPropertyName("keySizeBits")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? KeySizeBits { get; set; }
 
     [JsonPropertyName("secrets")]
@@ -52,7 +51,6 @@ public sealed class V2CryptoForwardRequest
     }
 
     [JsonPropertyName("options")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, string>? Options { get; set; }
 
     [JsonPropertyName("parameters")]
@@ -71,6 +69,9 @@ public sealed class V2CryptoForwardRequest
 /// </summary>
 public sealed class V2CryptoForwardResponse
 {
+    [JsonPropertyName("version")]
+    public string Version { get; set; } = "2.0";
+
     [JsonPropertyName("requestId")]
     public string RequestId { get; set; } = string.Empty;
 
@@ -116,6 +117,9 @@ public sealed class V2CryptoForwardResponse
 /// </summary>
 public sealed class V2CryptoInverseRequest
 {
+    [JsonPropertyName("version")]
+    public string Version { get; set; } = "2.0";
+
     [JsonPropertyName("requestId")]
     public string RequestId { get; set; } = Guid.NewGuid().ToString("D").ToLowerInvariant();
 
@@ -126,7 +130,6 @@ public sealed class V2CryptoInverseRequest
     public string RequesterNode { get; set; } = "EQ01";
 
     [JsonPropertyName("targetNode")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? TargetNode { get; set; }
 
     [JsonPropertyName("algorithmCode")]
@@ -136,7 +139,6 @@ public sealed class V2CryptoInverseRequest
     public string Operation { get; set; } = "inverse";
 
     [JsonPropertyName("keyId")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? KeyId { get; set; }
 
     [JsonPropertyName("secrets")]
@@ -151,7 +153,6 @@ public sealed class V2CryptoInverseRequest
     }
 
     [JsonPropertyName("options")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, string>? Options { get; set; }
 
     [JsonPropertyName("publicParameters")]

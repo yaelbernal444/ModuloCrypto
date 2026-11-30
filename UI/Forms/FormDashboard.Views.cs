@@ -1047,13 +1047,14 @@ public partial class FormDashboard
         else if (normAlg == "EUCLIDESAFFINE")
         {
             string defA = "5", defB = "8";
-            if (!string.IsNullOrWhiteSpace(prefillSecret))
+            if (!string.IsNullOrWhiteSpace(prefillSecret) &&
+                EuclidesAffineStrategy.TryParseAffineParameters(prefillSecret, null, isEncrypt: true, out int pA, out int pB, out _))
             {
-                var pts = prefillSecret.Split(new[] { ',', ';', ' ', ':' }, StringSplitOptions.RemoveEmptyEntries);
-                if (pts.Length >= 2) { defA = pts[0]; defB = pts[1]; }
+                defA = pA.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                defB = pB.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
-            fieldDefs.Add(("a", "Parámetro secreto 'a' (coprimo con el módulo, ej. 5):", defA, false, 0));
-            fieldDefs.Add(("b", "Parámetro secreto 'b' (desplazamiento entero, ej. 8):", defB, false, 0));
+            fieldDefs.Add(("a", "Multiplicador 'a' (coprimo con el módulo — impar para mod 256; 1,3,5,7,9,11,15,17,19,21,23,25 para mod 26):", defA, false, 0));
+            fieldDefs.Add(("b", "Desplazamiento 'b' (entero 0 a módulo - 1, por defecto 8):", defB, false, 0));
         }
         else if (normAlg == "CAESAR")
         {
@@ -1236,9 +1237,9 @@ public partial class FormDashboard
             optionKeyName = "modulus";
             cmbOptionSelector = new ComboBox();
             HologramTheme.StyleComboBox(cmbOptionSelector);
-            cmbOptionSelector.Items.AddRange(new object[] { "256", "26" });
+            cmbOptionSelector.Items.AddRange(new object[] { "256 (Bytes / Archivos)", "26 (Texto A-Z)" });
             string existing = pubParams != null && pubParams.TryGetValue("modulus", out var m) ? m.Trim() : "256";
-            cmbOptionSelector.SelectedItem = existing == "26" ? "26" : "256";
+            cmbOptionSelector.SelectedIndex = existing == "26" ? 1 : 0;
         }
         else if (normAlg == "HMACSHA256")
         {
@@ -1316,7 +1317,52 @@ public partial class FormDashboard
 
             Dictionary<string, string>? optsDict = null;
             if (cmbOptionSelector != null && optionKeyName != null && cmbOptionSelector.SelectedItem is string optVal)
-                optsDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [optionKeyName] = optVal };
+            {
+                string cleanOptVal = optionKeyName == "modulus"
+                    ? (optVal.StartsWith("26", StringComparison.Ordinal) ? "26" : "256")
+                    : optVal;
+                optsDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [optionKeyName] = cleanOptVal };
+            }
+
+            if (normAlg == "EUCLIDESAFFINE")
+            {
+                string rawA = secDict.TryGetValue("a", out var avStr) ? avStr : "5";
+                string rawB = secDict.TryGetValue("b", out var bvStr) ? bvStr : "8";
+                string modStr = optsDict != null && optsDict.TryGetValue("modulus", out var mvStr) ? mvStr : "256";
+                int modInt = modStr == "26" ? 26 : 256;
+
+                if (!int.TryParse(rawA, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int valA) ||
+                    !int.TryParse(rawB, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int valB))
+                {
+                    HologramDialog.ShowWarning(dlg, "El multiplicador 'a' y el desplazamiento 'b' deben ser números enteros válidos.", "Parámetros Afín");
+                    return;
+                }
+
+                if (!EuclidesAffineStrategy.IsCoprime(valA, modInt))
+                {
+                    int gcd = EuclidesAffineStrategy.GreatestCommonDivisor(valA, modInt);
+                    HologramDialog.ShowWarning(
+                        dlg,
+                        $"El multiplicador a={valA} NO es coprimo con el módulo {modInt} (gcd({valA}, {modInt}) = {gcd} != 1).\n\n" +
+                        $"• Para módulo 256: 'a' debe ser un entero IMPAR (ej. 3, 5, 7, 9, 11...).\n" +
+                        $"• Para módulo 26: 'a' debe ser 1, 3, 5, 7, 9, 11, 15, 17, 19, 21, 23 o 25.",
+                        "Multiplicador 'a' No Coprimo");
+                    return;
+                }
+
+                secDict["a"] = valA.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                secDict["b"] = valB.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+            else if (normAlg == "CAESAR")
+            {
+                string rawShift = secDict.Values.FirstOrDefault() ?? "3";
+                if (!int.TryParse(rawShift, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int shiftVal))
+                {
+                    HologramDialog.ShowWarning(dlg, "El desplazamiento ('shift') de César debe ser un número entero (ej. 3).", "Parámetro César");
+                    return;
+                }
+                secDict["shift"] = shiftVal.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
 
             if (normAlg == "XORASM" && isForward)
             {
@@ -1325,9 +1371,24 @@ public partial class FormDashboard
                 if (!optsDict.ContainsKey("rotationBits")) optsDict["rotationBits"] = "3";
             }
 
-            string localStr = normAlg == "EUCLIDESAFFINE"
-                ? $"{(secDict.TryGetValue("a", out var av) ? av : "1")},{(secDict.TryGetValue("b", out var bv) ? bv : "0")}"
-                : (secDict.Count > 0 ? secDict.Values.First() : string.Empty);
+            string localStr;
+            if (normAlg == "EUCLIDESAFFINE")
+            {
+                string modStr = optsDict != null && optsDict.TryGetValue("modulus", out var mvStr) ? mvStr : "256";
+                localStr = $"{(secDict.TryGetValue("a", out var av) ? av : "5")},{(secDict.TryGetValue("b", out var bv) ? bv : "8")},{modStr}";
+            }
+            else if (normAlg == "CAESAR" && isForward && optsDict != null && optsDict.TryGetValue("alphabet", out var cAlph))
+            {
+                localStr = $"{(secDict.TryGetValue("shift", out var sv) ? sv : secDict.Values.FirstOrDefault() ?? "3")},{cAlph}";
+            }
+            else if (normAlg == "VIGENERE" && isForward && optsDict != null && optsDict.TryGetValue("alphabet", out var vAlph) && vAlph == "A-Z")
+            {
+                localStr = JsonSerializer.Serialize(new { key = secDict.Values.FirstOrDefault() ?? "CRIPTOGRAFIA", alphabet = "A-Z" });
+            }
+            else
+            {
+                localStr = secDict.Count > 0 ? secDict.Values.First() : string.Empty;
+            }
 
             modalResult = new V2SecretsModalResult(
                 secDict.Count > 0 ? secDict : null,

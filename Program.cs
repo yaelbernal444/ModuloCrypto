@@ -203,10 +203,18 @@ internal static class Program
             int passedAlgorithms = 0;
             foreach (var alg in CryptoCatalog.OfficialAlgorithms)
             {
+                string samplePass = alg.Code switch
+                {
+                    "EUCLIDESAFFINE" => "5,8",
+                    "CAESAR" => "3",
+                    _ => "clave-prueba"
+                };
+                string loopPktId = Guid.NewGuid().ToString("D").ToLowerInvariant();
+                var execCtx = new CryptoExecutionContext(PacketId: loopPktId, OriginalFileName: "prueba.txt", OriginalExtension: ".txt");
                 var strat = CryptoCatalog.GetStrategy(alg.Code);
-                var enc = strat.Encrypt(sample, "clave-prueba");
-                var dec = strat.Decrypt(enc.OutputBytes, enc.SecretKeyBase64, enc.PublicParametersJson);
-                if (alg.IsReversible && !sample.SequenceEqual(dec.OutputBytes))
+                var enc = strat.Encrypt(sample, samplePass, execCtx);
+                var dec = strat.Decrypt(enc.OutputBytes, enc.SecretKeyBase64, enc.PublicParametersJson, execCtx);
+                if (!dec.Success || !sample.SequenceEqual(dec.OutputBytes))
                     throw new Exception($"Round-trip local falló para {alg.Code}");
                 passedAlgorithms++;
             }
@@ -1504,6 +1512,245 @@ internal static class Program
                 PacketWorkflowService.OnRequestStatusChanged -= onReqChanged;
                 PacketWorkflowService.OnPacketDecrypted -= onDecrypted;
             }
+
+            // =========================================================================
+            // BLOQUE 4 — PRUEBAS OBLIGATORIAS: AESGCM(128/256)+DES E2E, E-VERSION JSON, EUCLIDESAFFINE & CAESAR
+            // =========================================================================
+            NodeRuntimeState.ConfigureForMode(ProtocolVersionMode.V2, teamNumber: 1);
+            V2CertificateService.Initialize();
+
+            // Prueba 2: Serialización JSON de V2CryptoForwardRequest / V2CryptoInverseRequest con "version":"2.0" en camelCase y nulls conservados
+            var testFwdReqObj = new V2CryptoForwardRequest
+            {
+                RequestId = Guid.NewGuid().ToString("D").ToLowerInvariant(),
+                PacketId = Guid.NewGuid().ToString("D").ToLowerInvariant(),
+                RequesterNode = "EQ01",
+                TargetNode = "EQ01",
+                AlgorithmCode = "AESGCM",
+                Operation = "forward",
+                Secrets = null
+            };
+            string fwdReqJsonText = Encoding.UTF8.GetString(V2NetworkClient.SerializeCryptoRequestUtf8(testFwdReqObj));
+            if (!fwdReqJsonText.Contains("\"version\":\"2.0\"", StringComparison.Ordinal) ||
+                !fwdReqJsonText.Contains("\"secrets\":null", StringComparison.Ordinal))
+            {
+                throw new Exception($"V2CryptoForwardRequest JSON no cumple §10.6 camelCase/version: {fwdReqJsonText}");
+            }
+
+            var testInvReqObj = new V2CryptoInverseRequest
+            {
+                RequestId = Guid.NewGuid().ToString("D").ToLowerInvariant(),
+                PacketId = Guid.NewGuid().ToString("D").ToLowerInvariant(),
+                RequesterNode = "EQ01",
+                TargetNode = "EQ01",
+                AlgorithmCode = "AESGCM",
+                Operation = "inverse",
+                KeyId = null,
+                Secrets = null
+            };
+            string invReqJsonText = Encoding.UTF8.GetString(V2NetworkClient.SerializeCryptoRequestUtf8(testInvReqObj));
+            if (!invReqJsonText.Contains("\"version\":\"2.0\"", StringComparison.Ordinal) ||
+                !invReqJsonText.Contains("\"keyId\":null", StringComparison.Ordinal) ||
+                !invReqJsonText.Contains("\"secrets\":null", StringComparison.Ordinal))
+            {
+                throw new Exception($"V2CryptoInverseRequest JSON no cumple §10.6 camelCase/version/nulls: {invReqJsonText}");
+            }
+
+            // Verificar rechazo 400 E-VERSION en V2ApiHostService cuando version != "2.0"
+            ExpectValidationException(
+                () => V2ApiHostService.ExecuteForwardCryptoCore(
+                    new V2CryptoForwardRequest { Version = "1.0", AlgorithmCode = "AESGCM", RequesterNode = "EQ01" },
+                    sample,
+                    "bad_ver.txt",
+                    V2CertificateService.ExportPublicCertPem()),
+                "E-VERSION",
+                400);
+
+            // Prueba 3: EUCLIDESAFFINE (a=5, b=8, mod 256 y mod 26, más rechazo de a=4 par) y CAESAR ("3" -> shift=3, no 52)
+            var affineStrat = CryptoCatalog.GetStrategy("EUCLIDESAFFINE");
+            byte[] affinePlain256 = Encoding.UTF8.GetBytes("Prueba Afín Modulo 256 — EQ01/EQ06!");
+            var affEnc256 = affineStrat.Encrypt(affinePlain256, "5,8,256");
+            if (!affEnc256.Summary.Contains("a=5, b=8, a^-1=205, mod 256", StringComparison.Ordinal) ||
+                affEnc256.PublicParametersJson.Contains("\"a\"", StringComparison.Ordinal) ||
+                affEnc256.PublicParametersJson.Contains("\"b\"", StringComparison.Ordinal) ||
+                affEnc256.OutputBytes[0] != (byte)((5 * affinePlain256[0] + 8) & 0xFF))
+            {
+                throw new Exception($"EUCLIDESAFFINE mod 256 no aplicó exactamente a=5, b=8: summary={affEnc256.Summary}, pub={affEnc256.PublicParametersJson}");
+            }
+
+            foreach (string affineKeyInput in new[] { "5,8", "{\"a\":\"5\",\"b\":\"8\"}", "8", affEnc256.SecretKeyBase64 })
+            {
+                var affDec256 = affineStrat.Decrypt(affEnc256.OutputBytes, affineKeyInput, affEnc256.PublicParametersJson);
+                if (!affinePlain256.SequenceEqual(affDec256.OutputBytes))
+                    throw new Exception($"EUCLIDESAFFINE mod 256 falló al descifrar con llave '{affineKeyInput}'.");
+            }
+
+            byte[] affinePlain26 = Encoding.UTF8.GetBytes("HOLA Mundo 123!");
+            var affEnc26 = affineStrat.Encrypt(affinePlain26, "{\"a\":\"5\",\"b\":\"8\",\"modulus\":\"26\"}");
+            if (!affEnc26.Summary.Contains("a=5, b=8, a^-1=21, mod 26", StringComparison.Ordinal))
+                throw new Exception($"EUCLIDESAFFINE mod 26 summary inesperado: {affEnc26.Summary}");
+            var affDec26A = affineStrat.Decrypt(affEnc26.OutputBytes, "5,8", affEnc26.PublicParametersJson);
+            var affDec26B = affineStrat.Decrypt(affEnc26.OutputBytes, "{\"a\":\"5\",\"b\":\"8\"}", affEnc26.PublicParametersJson);
+            if (!affinePlain26.SequenceEqual(affDec26A.OutputBytes) || !affinePlain26.SequenceEqual(affDec26B.OutputBytes))
+                throw new Exception("EUCLIDESAFFINE mod 26 no recuperó el texto original exacto.");
+
+            bool rejectedEvenA = false;
+            try
+            {
+                _ = affineStrat.Encrypt(affinePlain256, "4,8");
+            }
+            catch (CryptographicException)
+            {
+                rejectedEvenA = true;
+            }
+            if (!rejectedEvenA)
+                throw new Exception("EUCLIDESAFFINE no rechazó a=4 (no coprimo con 256).");
+
+            var caesarStrat = CryptoCatalog.GetStrategy("CAESAR");
+            var caesarEncAz = caesarStrat.Encrypt(Encoding.UTF8.GetBytes("ABC xyz!"), "3,A-Z");
+            if (Encoding.UTF8.GetString(caesarEncAz.OutputBytes) != "DEF abc!")
+                throw new Exception($"CAESAR A-Z con '3' produjo '{Encoding.UTF8.GetString(caesarEncAz.OutputBytes)}' en lugar de 'DEF abc!'.");
+            var caesarDecAz = caesarStrat.Decrypt(caesarEncAz.OutputBytes, "3", caesarEncAz.PublicParametersJson);
+            if (Encoding.UTF8.GetString(caesarDecAz.OutputBytes) != "ABC xyz!")
+                throw new Exception("CAESAR A-Z falló al descifrar con '3'.");
+
+            var caesarEncByte = caesarStrat.Encrypt(new byte[] { 0x41, 0x42, 0x43 }, "3");
+            if (!caesarEncByte.OutputBytes.SequenceEqual(new byte[] { 0x44, 0x45, 0x46 }))
+                throw new Exception($"CAESAR BYTE con '3' desplazó a 0x{caesarEncByte.OutputBytes[0]:X2} en lugar de 0x44.");
+            var caesarDecByte = caesarStrat.Decrypt(caesarEncByte.OutputBytes, "3", caesarEncByte.PublicParametersJson);
+            if (!caesarDecByte.OutputBytes.SequenceEqual(new byte[] { 0x41, 0x42, 0x43 }))
+                throw new Exception("CAESAR BYTE falló al descifrar con '3'.");
+
+            // Prueba 1: AESGCM (passphrase "prueba123", Base64 32 B, Base64 16 B, DPAPI) + DES (passphrase y Base64 8 B) E2E local + POST /api/crypto/inverse EQ01
+            int eq01TestPort = GetFreeTcpPort();
+            NodeRuntimeState.ConfigureForMode(ProtocolVersionMode.V2, teamNumber: 1, explicitPort: eq01TestPort);
+            V2CertificateService.Initialize();
+            string e2eEq01Thumb = V2CertificateService.Thumbprint;
+            string e2eEq01Pem = V2CertificateService.ExportPublicCertPem();
+            var eq01CleanupIds = new List<string>();
+
+            await using (var eq01Runtime = new V2ProtocolRuntime())
+            {
+                if (!await eq01Runtime.StartAsync(eq01TestPort))
+                    throw new Exception($"No pudo iniciar eq01Runtime en puerto {eq01TestPort}: {eq01Runtime.LastStartupError}");
+
+                var eq01Peer = new PeerNode
+                {
+                    NodeId = "EQ01",
+                    TeamNumber = 1,
+                    IpAddress = "127.0.0.1",
+                    Port = eq01TestPort,
+                    CertThumbprint = e2eEq01Thumb,
+                    PinnedThumbprintSha256 = e2eEq01Thumb,
+                    CertificatePem = e2eEq01Pem,
+                    IsConfirmed = true,
+                    Status = "online"
+                };
+
+                byte[] e2ePayload = Encoding.UTF8.GetBytes("Payload E2E EQ01 AESGCM (128/256) y DES con AAD=PacketId y CC-ENV-1!");
+                string key32B64 = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+                string key16B64 = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
+                string key8B64 = Convert.ToBase64String(SymmetricKeyHelper.GenerateNonWeakDesKey());
+
+                var e2eCases = new (string Alg, string KeyInput, int ExpectedKeyBits)[]
+                {
+                    ("AESGCM", "prueba123", 256),
+                    ("AESGCM", key32B64, 256),
+                    ("AESGCM", key16B64, 128),
+                    ("DES", "prueba123", 64),
+                    ("DES", key8B64, 64)
+                };
+
+                foreach (var tc in e2eCases)
+                {
+                    string pktId = Guid.NewGuid().ToString("D").ToLowerInvariant();
+                    eq01CleanupIds.Add(pktId);
+                    var ctx = new CryptoExecutionContext(PacketId: pktId, OriginalFileName: "e2e_eq01.txt", OriginalExtension: ".txt");
+                    var strat = CryptoCatalog.GetStrategy(tc.Alg);
+                    var encRes = strat.Encrypt(e2ePayload, tc.KeyInput, ctx);
+
+                    // Verificar DPAPI Protect/Unprotect no rompe Decrypt
+                    string dpapiProtected = SymmetricKeyHelper.ProtectSecretForStorage(encRes.SecretKeyBase64);
+                    if (!dpapiProtected.StartsWith("DPAPI:", StringComparison.Ordinal))
+                        throw new Exception("ProtectSecretForStorage no agregó prefijo DPAPI:.");
+
+                    var rec = new RegistroCifrado
+                    {
+                        PacketId = pktId,
+                        NombreArchivo = "e2e_eq01.txt",
+                        Extension = ".txt",
+                        BytesCifrados = Convert.ToBase64String(encRes.OutputBytes),
+                        AlgoritmoCodigo = tc.Alg,
+                        ParametrosPublicosJson = encRes.PublicParametersJson,
+                        LlaveSecretaBase64 = encRes.SecretKeyBase64,
+                        LinkDescifradoRemoto = V2FormatValidators.BuildKeyId("EQ01", pktId),
+                        NodoRaiz = "EQ01"
+                    };
+
+                    string zipPath = V2PacketZipService.CreatePacketZip(rec, encRes.OutputBytes, packetType: "package", operation: "forward");
+                    tempFiles.Add(zipPath);
+
+                    var parsedZip = V2PacketZipService.ReadPacketZip(zipPath, enforceStrictSignature: true);
+                    if (parsedZip.Manifest.PacketId != pktId)
+                        throw new Exception($"CreatePacketZip alteró PacketId: esperado={pktId}, actual={parsedZip.Manifest.PacketId}");
+
+                    if (tc.Alg == "AESGCM")
+                    {
+                        if (parsedZip.Manifest.EncryptedSizeBytes != parsedZip.Manifest.OriginalSizeBytes ||
+                            parsedZip.PayloadBytes.Length != e2ePayload.Length)
+                        {
+                            throw new Exception("En AESGCM v2.0 datos.enc debe medir exactamente igual que el plaintext (sin concatenar nonce/tag).");
+                        }
+                        if (!parsedZip.Manifest.PublicParameters.TryGetValue("keySizeBits", out var ksVal) ||
+                            ksVal != tc.ExpectedKeyBits.ToString())
+                        {
+                            throw new Exception($"AESGCM keySizeBits esperado={tc.ExpectedKeyBits}, actual={parsedZip.Manifest.PublicParameters.GetValueOrDefault("keySizeBits")}");
+                        }
+                    }
+
+                    // 1) Descifrado local con la entrada original del usuario, con SecretKeyBase64 y con cadena protegida DPAPI:
+                    foreach (string candidateInput in new[] { tc.KeyInput, encRes.SecretKeyBase64, dpapiProtected, $"\"{tc.KeyInput}\"" })
+                    {
+                        var localDec = strat.Decrypt(parsedZip.PayloadBytes, candidateInput, encRes.PublicParametersJson, ctx);
+                        if (!e2ePayload.SequenceEqual(localDec.OutputBytes))
+                            throw new Exception($"Falló descifrado local {tc.Alg} ({tc.ExpectedKeyBits}-bit) con entrada '{candidateInput[..Math.Min(12, candidateInput.Length)]}'.");
+                    }
+
+                    // 2) Descifrado remoto enviando el paquete .zip y la clave sellada en CC-ENV-1 a POST /api/crypto/inverse de EQ01
+                    byte[] zipBytes = await File.ReadAllBytesAsync(zipPath);
+                    foreach (string remoteKeyAttempt in new[] { tc.KeyInput, encRes.SecretKeyBase64 })
+                    {
+                        var (secDict, optDict) = PacketWorkflowService.BuildV2SecretsAndOptionsFromInput(tc.Alg, remoteKeyAttempt, parsedZip.Manifest.PublicParameters);
+                        var (invOk, invPlain, invResZip, invErr) = await V2NetworkClient.CallRemoteInverseAsync(
+                            eq01Peer,
+                            tc.Alg,
+                            pktId,
+                            zipBytes,
+                            parsedZip.Manifest.PublicParameters,
+                            secretsDictionary: secDict,
+                            options: optDict);
+
+                        if (!invOk || invPlain == null || !e2ePayload.SequenceEqual(invPlain) || invResZip?.Manifest.Verification?.Valid == false)
+                            throw new Exception($"Falló POST /api/crypto/inverse en EQ01 para {tc.Alg} ({tc.ExpectedKeyBits}-bit) con '{remoteKeyAttempt}': {invErr}");
+                    }
+                }
+            }
+
+            try
+            {
+                using var dbCleanEq01 = new AppDbContext();
+                var stale = dbCleanEq01.RegistrosCifrados.Where(r => eq01CleanupIds.Contains(r.PacketId)).ToList();
+                if (stale.Count > 0)
+                {
+                    dbCleanEq01.RegistrosCifrados.RemoveRange(stale);
+                    dbCleanEq01.SaveChanges();
+                }
+                AppDbContext.CheckpointWalTruncate();
+            }
+            catch { }
+
+            NodeRuntimeState.ConfigureForMode(ProtocolVersionMode.V2, teamNumber: 1);
+            V2CertificateService.Initialize();
 
             Console.WriteLine(
                 $"SELFTEST_OK: DualArchitecture=v1.0+v2.0, SinglePersistentDB={AppDbContext.DatabasePath}, Consolidation={AppDbContext.LastConsolidationReport}, " +

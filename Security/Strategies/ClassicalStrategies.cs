@@ -14,49 +14,64 @@ public sealed class CaesarStrategy : ICryptoStrategy
         Code = "CAESAR",
         DisplayName = "Cifrado César",
         Category = "Clásico Sustitución",
-        Description = "Desplazamiento modular César sobre espacio completo de bytes (mod 256)."
+        Description = "Desplazamiento modular César sobre espacio de bytes (mod 256) o alfabeto A-Z (mod 26)."
     };
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
-        int shift = string.IsNullOrWhiteSpace(optionalPassphrase)
-            ? RandomNumberGenerator.GetInt32(1, 255)
-            : (Math.Abs(optionalPassphrase.Sum(c => c)) % 254) + 1;
+        ParseCaesarInput(optionalPassphrase, null, isEncrypt: true, out int rawShift, out string alphabet);
+
+        bool isAz = string.Equals(alphabet, "A-Z", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(alphabet, "AZ", StringComparison.OrdinalIgnoreCase);
+        string normAlphabet = isAz ? "A-Z" : "BYTE";
 
         byte[] cipher = new byte[plainBytes.Length];
-        for (int i = 0; i < plainBytes.Length; i++)
-            cipher[i] = (byte)((plainBytes[i] + shift) & 0xFF);
+        int effectiveShift;
+        if (isAz)
+        {
+            effectiveShift = ((rawShift % 26) + 26) % 26;
+            for (int i = 0; i < plainBytes.Length; i++)
+            {
+                byte b = plainBytes[i];
+                if (b is >= (byte)'A' and <= (byte)'Z')
+                    cipher[i] = (byte)('A' + ((b - 'A' + effectiveShift) % 26));
+                else if (b is >= (byte)'a' and <= (byte)'z')
+                    cipher[i] = (byte)('a' + ((b - 'a' + effectiveShift) % 26));
+                else
+                    cipher[i] = b;
+            }
+        }
+        else
+        {
+            effectiveShift = ((rawShift % 256) + 256) % 256;
+            for (int i = 0; i < plainBytes.Length; i++)
+                cipher[i] = (byte)((plainBytes[i] + effectiveShift) & 0xFF);
+        }
+
+        var pubDict = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["alphabet"] = normAlphabet
+        };
 
         return new CryptoOperationResult
         {
             AlgorithmCode = Info.Code,
             OutputBytes = cipher,
-            SecretKeyBase64 = Convert.ToBase64String(new[] { (byte)shift }),
-            PublicParametersJson = JsonSerializer.Serialize(new { alphabet = "BYTE-256", shiftHint = "Protected" }),
-            Summary = $"Cifrado César aplicado (shift={shift}, {cipher.Length} bytes)."
+            SecretKeyBase64 = rawShift.ToString(CultureInfo.InvariantCulture),
+            PublicParametersJson = JsonSerializer.Serialize(pubDict),
+            Summary = $"Cifrado César aplicado (shift={rawShift}, alphabet={normAlphabet}, {cipher.Length} bytes)."
         };
     }
 
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
     {
-        string alphabet = "BYTE";
-        if (!string.IsNullOrWhiteSpace(publicParametersJson))
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(publicParametersJson);
-                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string parsedAlphabet, "alphabet", "space", "mode"))
-                    alphabet = parsedAlphabet.Trim();
-            }
-            catch { }
-        }
+        ParseCaesarInput(secretKeyBase64, publicParametersJson, isEncrypt: false, out int rawShift, out string alphabet);
 
-        if (!KeyInputParser.TryParseIntegerKey(secretKeyBase64, out int rawShift))
-            throw new CryptographicException("Llave César inválida: se esperaba un desplazamiento entero o Base64 de 1/4 bytes.");
+        bool isAz = string.Equals(alphabet, "A-Z", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(alphabet, "AZ", StringComparison.OrdinalIgnoreCase);
 
         byte[] plain = new byte[cipherBytes.Length];
-        if (string.Equals(alphabet, "A-Z", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(alphabet, "AZ", StringComparison.OrdinalIgnoreCase))
+        if (isAz)
         {
             int s = ((rawShift % 26) + 26) % 26;
             for (int i = 0; i < cipherBytes.Length; i++)
@@ -81,10 +96,94 @@ public sealed class CaesarStrategy : ICryptoStrategy
         {
             AlgorithmCode = Info.Code,
             OutputBytes = plain,
-            SecretKeyBase64 = secretKeyBase64,
+            SecretKeyBase64 = rawShift.ToString(CultureInfo.InvariantCulture),
             PublicParametersJson = publicParametersJson,
-            Summary = $"Cifrado César descifrado ({plain.Length} bytes, {alphabet})."
+            Summary = $"Cifrado César descifrado (shift={rawShift}, {plain.Length} bytes, {alphabet})."
         };
+    }
+
+    private static void ParseCaesarInput(
+        string? rawInput,
+        string? publicParametersJson,
+        bool isEncrypt,
+        out int shift,
+        out string alphabet)
+    {
+        alphabet = "BYTE";
+        if (!string.IsNullOrWhiteSpace(publicParametersJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(publicParametersJson);
+                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string parsedAlphabet, "alphabet", "space", "mode") &&
+                    !string.IsNullOrWhiteSpace(parsedAlphabet))
+                {
+                    alphabet = parsedAlphabet.Trim().Contains("A-Z", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(parsedAlphabet.Trim(), "AZ", StringComparison.OrdinalIgnoreCase)
+                        ? "A-Z"
+                        : "BYTE";
+                }
+            }
+            catch { }
+        }
+
+        string cleaned = SymmetricKeyHelper.SanitizeSecretInput(rawInput);
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            if (isEncrypt)
+            {
+                shift = 3;
+                return;
+            }
+            throw new CryptographicException("Llave César vacía: ingresa un desplazamiento entero (ej. 3).");
+        }
+
+        if (cleaned.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(cleaned);
+                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string jsonAlphabet, "alphabet", "space", "mode") &&
+                    !string.IsNullOrWhiteSpace(jsonAlphabet))
+                {
+                    alphabet = jsonAlphabet.Trim().Contains("A-Z", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(jsonAlphabet.Trim(), "AZ", StringComparison.OrdinalIgnoreCase)
+                        ? "A-Z"
+                        : "BYTE";
+                }
+                if (KeyInputParser.TryGetJsonInt(doc.RootElement, out shift, "shift", "key", "b", "offset"))
+                    return;
+            }
+            catch { }
+        }
+
+        // Soporte "3,A-Z" o "3:BYTE"
+        var parts = cleaned.Split(new[] { ',', ';', ':' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2 && int.TryParse(parts[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedFirst))
+        {
+            shift = parsedFirst;
+            string p1 = parts[1].Trim();
+            if (p1.Contains("A-Z", StringComparison.OrdinalIgnoreCase) || string.Equals(p1, "AZ", StringComparison.OrdinalIgnoreCase))
+                alphabet = "A-Z";
+            else if (p1.Contains("BYTE", StringComparison.OrdinalIgnoreCase) || p1 == "256")
+                alphabet = "BYTE";
+            return;
+        }
+
+        if (int.TryParse(cleaned, NumberStyles.Integer, CultureInfo.InvariantCulture, out shift))
+            return;
+
+        if (KeyInputParser.TryParseIntegerKey(cleaned, out shift))
+            return;
+
+        if (isEncrypt)
+        {
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(cleaned));
+            shift = (hash[0] % 25) + 1;
+            return;
+        }
+
+        throw new CryptographicException("Llave César inválida: se esperaba un desplazamiento entero (ej. 3) o Base64 de 1/4 bytes.");
     }
 }
 
@@ -96,26 +195,89 @@ public sealed class VigenereStrategy : ICryptoStrategy
         Code = "VIGENERE",
         DisplayName = "Cifrado Vigenère",
         Category = "Clásico Polialfabético",
-        Description = "Sustitución polialfabética Vigenère extendida a bytes (mod 256)."
+        Description = "Sustitución polialfabética Vigenère sobre bytes (mod 256) o alfabeto A-Z (mod 26)."
     };
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
-        byte[] key = string.IsNullOrWhiteSpace(optionalPassphrase)
-            ? RandomNumberGenerator.GetBytes(16)
-            : Encoding.UTF8.GetBytes(optionalPassphrase);
+        string cleaned = SymmetricKeyHelper.SanitizeSecretInput(optionalPassphrase);
+        string alphabet = "BYTE";
+        string keyText = cleaned;
 
+        if (cleaned.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(cleaned);
+                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string parsedAlg, "alphabet", "space", "mode") &&
+                    !string.IsNullOrWhiteSpace(parsedAlg))
+                {
+                    alphabet = parsedAlg.Trim().Contains("A-Z", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(parsedAlg.Trim(), "AZ", StringComparison.OrdinalIgnoreCase)
+                        ? "A-Z"
+                        : "BYTE";
+                }
+                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string kVal, "key", "passphrase", "keyword") &&
+                    !string.IsNullOrWhiteSpace(kVal))
+                {
+                    keyText = kVal.Trim();
+                }
+            }
+            catch { }
+        }
+
+        if (string.IsNullOrWhiteSpace(keyText))
+        {
+            char[] letters = new char[12];
+            for (int i = 0; i < letters.Length; i++)
+                letters[i] = (char)('A' + RandomNumberGenerator.GetInt32(0, 26));
+            keyText = new string(letters);
+        }
+
+        byte[] keyBytes = Encoding.UTF8.GetBytes(keyText);
         byte[] cipher = new byte[plainBytes.Length];
-        for (int i = 0; i < plainBytes.Length; i++)
-            cipher[i] = (byte)((plainBytes[i] + key[i % key.Length]) & 0xFF);
+
+        if (string.Equals(alphabet, "A-Z", StringComparison.OrdinalIgnoreCase))
+        {
+            var shifts = ExtractAzShifts(keyBytes);
+            int kIdx = 0;
+            for (int i = 0; i < plainBytes.Length; i++)
+            {
+                byte b = plainBytes[i];
+                if (b is >= (byte)'A' and <= (byte)'Z')
+                {
+                    int s = shifts[kIdx++ % shifts.Count];
+                    cipher[i] = (byte)('A' + ((b - 'A' + s) % 26));
+                }
+                else if (b is >= (byte)'a' and <= (byte)'z')
+                {
+                    int s = shifts[kIdx++ % shifts.Count];
+                    cipher[i] = (byte)('a' + ((b - 'a' + s) % 26));
+                }
+                else
+                {
+                    cipher[i] = b;
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < plainBytes.Length; i++)
+                cipher[i] = (byte)((plainBytes[i] + keyBytes[i % keyBytes.Length]) & 0xFF);
+        }
+
+        var pubDict = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["alphabet"] = alphabet
+        };
 
         return new CryptoOperationResult
         {
             AlgorithmCode = Info.Code,
             OutputBytes = cipher,
-            SecretKeyBase64 = Convert.ToBase64String(key),
-            PublicParametersJson = JsonSerializer.Serialize(new { keyLength = key.Length, space = "BYTE-256" }),
-            Summary = $"Vigenère cifrado (llave {key.Length} bytes, {cipher.Length} bytes)."
+            SecretKeyBase64 = keyText,
+            PublicParametersJson = JsonSerializer.Serialize(pubDict),
+            Summary = $"Vigenère cifrado (llave '{keyText}', alphabet={alphabet}, {cipher.Length} bytes)."
         };
     }
 
@@ -138,25 +300,36 @@ public sealed class VigenereStrategy : ICryptoStrategy
             catch { }
         }
 
+        string trimmed = SymmetricKeyHelper.SanitizeSecretInput(secretKeyBase64);
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(trimmed);
+                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string parsedAlg, "alphabet", "space", "mode") &&
+                    !string.IsNullOrWhiteSpace(parsedAlg))
+                {
+                    alphabet = parsedAlg.Trim();
+                }
+                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string kVal, "key", "passphrase", "keyword") &&
+                    !string.IsNullOrWhiteSpace(kVal))
+                {
+                    trimmed = kVal.Trim();
+                }
+            }
+            catch { }
+        }
+
         byte[] plain = new byte[cipherBytes.Length];
         if (string.Equals(alphabet, "A-Z", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(alphabet, "AZ", StringComparison.OrdinalIgnoreCase))
         {
-            string trimmed = (secretKeyBase64 ?? string.Empty).Trim();
             byte[] keySource = KeyInputParser.HasExplicitBase64Markers(trimmed) &&
                                KeyInputParser.TryDecodeBase64Strict(trimmed, out var decodedAz)
                 ? decodedAz
                 : Encoding.UTF8.GetBytes(trimmed);
 
-            var shifts = new List<int>(keySource.Length);
-            foreach (byte kb in keySource)
-            {
-                if (kb is >= (byte)'A' and <= (byte)'Z') shifts.Add(kb - 'A');
-                else if (kb is >= (byte)'a' and <= (byte)'z') shifts.Add(kb - 'a');
-            }
-
-            if (shifts.Count == 0)
-                throw new CryptographicException("Llave Vigenère inválida para alfabeto A-Z.");
+            var shifts = ExtractAzShifts(keySource);
 
             int kIdx = 0;
             for (int i = 0; i < cipherBytes.Length; i++)
@@ -183,7 +356,7 @@ public sealed class VigenereStrategy : ICryptoStrategy
         else
         {
             byte[] key = KeyInputParser.ParseRawOrTextKey(
-                secretKeyBase64,
+                trimmed,
                 expectedBytes: keyLength,
                 preferBase64WithoutPadding: keyLength.HasValue && keyLength.Value >= 16);
 
@@ -198,14 +371,29 @@ public sealed class VigenereStrategy : ICryptoStrategy
         {
             AlgorithmCode = Info.Code,
             OutputBytes = plain,
-            SecretKeyBase64 = secretKeyBase64 ?? string.Empty,
+            SecretKeyBase64 = trimmed,
             PublicParametersJson = publicParametersJson,
             Summary = $"Vigenère descifrado ({plain.Length} bytes, {alphabet})."
         };
     }
+
+    private static List<int> ExtractAzShifts(byte[] keySource)
+    {
+        var shifts = new List<int>(keySource.Length);
+        foreach (byte kb in keySource)
+        {
+            if (kb is >= (byte)'A' and <= (byte)'Z') shifts.Add(kb - 'A');
+            else if (kb is >= (byte)'a' and <= (byte)'z') shifts.Add(kb - 'a');
+        }
+
+        if (shifts.Count == 0)
+            throw new CryptographicException("Llave Vigenère inválida para alfabeto A-Z (debe contener al menos una letra A-Z).");
+
+        return shifts;
+    }
 }
 
-/// <summary>10. XORASM — XOR en Registro (simulación de operaciones de registro ROL/XOR de 64 bits)</summary>
+/// <summary>10. XORASM — XOR en Registro (simulación de operaciones de registro ROL/XOR)</summary>
 public sealed class XorAsmStrategy : ICryptoStrategy
 {
     public CryptoAlgorithmInfo Info { get; } = new()
@@ -213,24 +401,72 @@ public sealed class XorAsmStrategy : ICryptoStrategy
         Code = "XORASM",
         DisplayName = "XOR en Registro",
         Category = "Bajo Nivel / Registro",
-        Description = "Flujo XOR con rotación de registros de 64 bits (ROL/XOR estilo ensamblador x64)."
+        Description = "Flujo XOR con rotación de registros (ROL/ROR v2.0 y modo 64-bit x64)."
     };
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
-        byte[] key = string.IsNullOrWhiteSpace(optionalPassphrase)
-            ? RandomNumberGenerator.GetBytes(16)
-            : SHA256.HashData(Encoding.UTF8.GetBytes(optionalPassphrase))[..16];
-        byte[] iv = RandomNumberGenerator.GetBytes(8);
-        byte[] output = Transform(plainBytes, key, iv);
+        string cleaned = SymmetricKeyHelper.SanitizeSecretInput(optionalPassphrase);
+        string rotation = "ROL";
+        int rotationBits = 3;
+        string keyText = cleaned;
+
+        if (cleaned.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(cleaned);
+                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string rot, "rotation", "rotateDirection", "op") &&
+                    !string.IsNullOrWhiteSpace(rot))
+                {
+                    rotation = rot.Trim().ToUpperInvariant();
+                }
+                if (KeyInputParser.TryGetJsonInt(doc.RootElement, out int rb, "rotationBits", "rotBits", "bits"))
+                {
+                    rotationBits = Math.Clamp(rb, 0, 7);
+                }
+                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string kVal, "key", "passphrase") &&
+                    !string.IsNullOrWhiteSpace(kVal))
+                {
+                    keyText = kVal.Trim();
+                }
+            }
+            catch { }
+        }
+
+        if (string.IsNullOrWhiteSpace(keyText))
+            keyText = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+
+        byte[] key = KeyInputParser.ParseRawOrTextKey(keyText);
+        if (key.Length == 0)
+            key = Encoding.UTF8.GetBytes("clave123");
+
+        int r = ((rotationBits % 8) + 8) % 8;
+        byte[] output = new byte[plainBytes.Length];
+        for (int i = 0; i < plainBytes.Length; i++)
+        {
+            byte x = (byte)(plainBytes[i] ^ key[i % key.Length]);
+            output[i] = rotation switch
+            {
+                "ROL" when r > 0 => (byte)(((x << r) | (x >> (8 - r))) & 0xFF),
+                "ROR" when r > 0 => (byte)(((x >> r) | (x << (8 - r))) & 0xFF),
+                _ => x
+            };
+        }
+
+        var pubDict = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["rotation"] = rotation,
+            ["rotationBits"] = r.ToString(CultureInfo.InvariantCulture)
+        };
 
         return new CryptoOperationResult
         {
             AlgorithmCode = Info.Code,
             OutputBytes = output,
-            SecretKeyBase64 = Convert.ToBase64String(key),
-            PublicParametersJson = JsonSerializer.Serialize(new { registerWidth = "64-bit ROL/XOR", iv = Convert.ToBase64String(iv) }),
-            Summary = $"XORASM (registro RAX/RBX 64-bit) aplicado ({output.Length} bytes)."
+            SecretKeyBase64 = keyText,
+            PublicParametersJson = JsonSerializer.Serialize(pubDict),
+            Summary = $"XORASM ({rotation} {r} bits) aplicado ({output.Length} bytes)."
         };
     }
 
@@ -242,6 +478,7 @@ public sealed class XorAsmStrategy : ICryptoStrategy
             if (!string.IsNullOrWhiteSpace(publicParametersJson))
                 doc = JsonDocument.Parse(publicParametersJson);
 
+            string cleanedKey = SymmetricKeyHelper.SanitizeSecretInput(secretKeyBase64);
             byte[] plain;
             if (doc != null &&
                 KeyInputParser.TryGetJsonString(doc.RootElement, out string ivStr, "iv", "ivBase64", "nonce") &&
@@ -250,8 +487,16 @@ public sealed class XorAsmStrategy : ICryptoStrategy
                 if (!KeyInputParser.TryDecodeBase64OrHex(ivStr, out byte[] iv) || iv.Length < 8)
                     throw new CryptographicException("IV de XORASM inválido o corrupto.");
 
-                byte[] nativeKey = KeyInputParser.ResolveFixedLengthKey(secretKeyBase64, 16, "XORASM");
-                plain = Transform(cipherBytes, nativeKey, iv);
+                byte[] nativeKey;
+                try
+                {
+                    nativeKey = KeyInputParser.ResolveFixedLengthKey(cleanedKey, 16, "XORASM");
+                }
+                catch
+                {
+                    nativeKey = SHA256.HashData(Encoding.UTF8.GetBytes(cleanedKey))[..16];
+                }
+                plain = Transform64Bit(cipherBytes, nativeKey, iv);
             }
             else
             {
@@ -269,7 +514,22 @@ public sealed class XorAsmStrategy : ICryptoStrategy
                         expectedKeyLen = kl > 0 ? kl : null;
                 }
 
-                byte[] key = KeyInputParser.ParseRawOrTextKey(secretKeyBase64, expectedBytes: expectedKeyLen);
+                if (cleanedKey.StartsWith('{'))
+                {
+                    try
+                    {
+                        using var keyDoc = JsonDocument.Parse(cleanedKey);
+                        if (KeyInputParser.TryGetJsonString(keyDoc.RootElement, out string rot, "rotation"))
+                            rotation = rot.Trim().ToUpperInvariant();
+                        if (KeyInputParser.TryGetJsonInt(keyDoc.RootElement, out int rb, "rotationBits"))
+                            rotationBits = rb;
+                        if (KeyInputParser.TryGetJsonString(keyDoc.RootElement, out string kv, "key") && !string.IsNullOrWhiteSpace(kv))
+                            cleanedKey = kv.Trim();
+                    }
+                    catch { }
+                }
+
+                byte[] key = KeyInputParser.ParseRawOrTextKey(cleanedKey, expectedBytes: expectedKeyLen);
                 if (key.Length == 0)
                     throw new CryptographicException("Llave XORASM vacía o inválida.");
 
@@ -292,7 +552,7 @@ public sealed class XorAsmStrategy : ICryptoStrategy
             {
                 AlgorithmCode = Info.Code,
                 OutputBytes = plain,
-                SecretKeyBase64 = secretKeyBase64,
+                SecretKeyBase64 = cleanedKey,
                 PublicParametersJson = publicParametersJson,
                 Summary = $"XORASM revertido con éxito ({plain.Length} bytes)."
             };
@@ -303,7 +563,7 @@ public sealed class XorAsmStrategy : ICryptoStrategy
         }
     }
 
-    private static byte[] Transform(byte[] data, byte[] key, byte[] iv)
+    private static byte[] Transform64Bit(byte[] data, byte[] key, byte[] iv)
     {
         ulong rax = BinaryPrimitives.ReadUInt64LittleEndian(key.AsSpan(0, 8));
         ulong rbx = BinaryPrimitives.ReadUInt64LittleEndian(key.AsSpan(8, 8));
@@ -329,46 +589,84 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
         Code = "EUCLIDESAFFINE",
         DisplayName = "Euclides Extendido / Afín",
         Category = "Teoría de Números",
-        Description = "Cifrado Afín E(x)=(ax+b) mod 256 con inverso multiplicativo calculado vía Euclides Extendido."
+        Description = "Cifrado Afín E(x)=(ax+b) mod m (256 o 26) con inverso multiplicativo calculado vía Euclides Extendido."
     };
+
+    public static int GreatestCommonDivisor(int a, int b)
+    {
+        a = Math.Abs(a);
+        b = Math.Abs(b);
+        while (b != 0)
+        {
+            int t = b;
+            b = a % b;
+            a = t;
+        }
+        return a;
+    }
+
+    public static bool IsCoprime(int a, int modulus)
+    {
+        if (modulus <= 1) return false;
+        int normA = ((a % modulus) + modulus) % modulus;
+        return normA > 0 && GreatestCommonDivisor(normA, modulus) == 1;
+    }
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
-        // 'a' debe ser coprimo con 256 (cualquier impar en [3..253])
-        int a = (RandomNumberGenerator.GetInt32(1, 126) * 2) + 1;
-        int b = RandomNumberGenerator.GetInt32(1, 255);
-        int aInv = ModInverse(a, 256);
+        if (!TryParseAffineParameters(optionalPassphrase, publicParametersJson: null, isEncrypt: true, out int a, out int b, out int modulus))
+            throw new CryptographicException("Parámetros Afín inválidos: especifica multiplicador 'a' y desplazamiento 'b' (ej. \"5,8\").");
+
+        a = ((a % modulus) + modulus) % modulus;
+        b = ((b % modulus) + modulus) % modulus;
+        int aInv = ModInverse(a, modulus);
 
         byte[] cipher = new byte[plainBytes.Length];
-        for (int i = 0; i < plainBytes.Length; i++)
-            cipher[i] = (byte)((a * plainBytes[i] + b) & 0xFF);
+        if (modulus == 26)
+        {
+            for (int i = 0; i < plainBytes.Length; i++)
+            {
+                byte ch = plainBytes[i];
+                if (ch is >= (byte)'A' and <= (byte)'Z')
+                    cipher[i] = (byte)('A' + ((a * (ch - 'A') + b) % 26));
+                else if (ch is >= (byte)'a' and <= (byte)'z')
+                    cipher[i] = (byte)('a' + ((a * (ch - 'a') + b) % 26));
+                else
+                    cipher[i] = ch;
+            }
+        }
+        else
+        {
+            for (int i = 0; i < plainBytes.Length; i++)
+                cipher[i] = (byte)(((a * plainBytes[i]) + b) % modulus);
+        }
+
+        // Guardar en publicParameters estrictamente { "modulus": "256" } (o "26"), sin exponer jamás 'a' ni 'b'
+        var pubDict = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["modulus"] = modulus.ToString(CultureInfo.InvariantCulture)
+        };
+
+        var secretDict = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["a"] = a.ToString(CultureInfo.InvariantCulture),
+            ["b"] = b.ToString(CultureInfo.InvariantCulture)
+        };
 
         return new CryptoOperationResult
         {
             AlgorithmCode = Info.Code,
             OutputBytes = cipher,
-            SecretKeyBase64 = Convert.ToBase64String(new[] { (byte)a, (byte)b, (byte)aInv }),
-            PublicParametersJson = JsonSerializer.Serialize(new { modulus = 256, gcdCheck = "gcd(a,256)=1", formula = "E(x)=(a*x+b) mod 256" }),
-            Summary = $"Afín (a={a}, b={b}, a^-1={aInv} mod 256) cifrado ({cipher.Length} bytes)."
+            SecretKeyBase64 = JsonSerializer.Serialize(secretDict),
+            PublicParametersJson = JsonSerializer.Serialize(pubDict),
+            Summary = $"Afín (a={a}, b={b}, a^-1={aInv}, mod {modulus})"
         };
     }
 
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
     {
-        int modulus = 256;
-        if (!string.IsNullOrWhiteSpace(publicParametersJson))
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(publicParametersJson);
-                if (KeyInputParser.TryGetJsonInt(doc.RootElement, out int parsedMod, "modulus", "m") && parsedMod > 1)
-                    modulus = parsedMod;
-            }
-            catch { }
-        }
-
-        if (!TryParseAffineKey(secretKeyBase64, out int a, out int b))
-            throw new CryptographicException("Llave Afín inválida: usa formato \"a,b\", JSON {\"a\":...,\"b\":...} o Base64 de 3 bytes.");
+        if (!TryParseAffineParameters(secretKeyBase64, publicParametersJson, isEncrypt: false, out int a, out int b, out int modulus))
+            throw new CryptographicException("Llave Afín inválida: usa formato \"a,b\", un entero de desplazamiento \"b\", JSON {\"a\":\"5\",\"b\":\"8\"} o Base64 de 3 bytes.");
 
         a = ((a % modulus) + modulus) % modulus;
         b = ((b % modulus) + modulus) % modulus;
@@ -398,56 +696,132 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
         {
             AlgorithmCode = Info.Code,
             OutputBytes = plain,
-            SecretKeyBase64 = secretKeyBase64,
+            SecretKeyBase64 = JsonSerializer.Serialize(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["a"] = a.ToString(CultureInfo.InvariantCulture),
+                ["b"] = b.ToString(CultureInfo.InvariantCulture)
+            }),
             PublicParametersJson = publicParametersJson,
-            Summary = $"Afín descifrado con inverso modular a^-1={aInv} mod {modulus} ({plain.Length} bytes)."
+            Summary = $"Afín (a={a}, b={b}, a^-1={aInv}, mod {modulus})"
         };
     }
 
-    private static bool TryParseAffineKey(string? input, out int a, out int b)
+    public static bool TryParseAffineParameters(
+        string? input,
+        string? publicParametersJson,
+        bool isEncrypt,
+        out int a,
+        out int b,
+        out int modulus)
     {
-        a = 0;
-        b = 0;
-        if (string.IsNullOrWhiteSpace(input)) return false;
+        a = 5;
+        b = 8;
+        modulus = 256;
 
-        string trimmed = input.Trim();
+        if (!string.IsNullOrWhiteSpace(publicParametersJson))
+        {
+            try
+            {
+                using var pubDoc = JsonDocument.Parse(publicParametersJson);
+                if (KeyInputParser.TryGetJsonInt(pubDoc.RootElement, out int parsedMod, "modulus", "m", "opt.modulus") &&
+                    parsedMod is 26 or 256)
+                {
+                    modulus = parsedMod;
+                }
+            }
+            catch { }
+        }
+
+        string trimmed = SymmetricKeyHelper.SanitizeSecretInput(input);
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return isEncrypt;
+        }
+
+        // 1. JSON: {"a":"5","b":"8","modulus":"256"} o {"a":5,"b":8}
         if (trimmed.StartsWith('{'))
         {
             try
             {
                 using var doc = JsonDocument.Parse(trimmed);
-                if (KeyInputParser.TryGetJsonInt(doc.RootElement, out a, "a") &&
-                    KeyInputParser.TryGetJsonInt(doc.RootElement, out b, "b"))
+                if (KeyInputParser.TryGetJsonInt(doc.RootElement, out int jsonMod, "modulus", "m", "opt.modulus") &&
+                    jsonMod is 26 or 256)
                 {
+                    modulus = jsonMod;
+                }
+
+                bool hasA = KeyInputParser.TryGetJsonInt(doc.RootElement, out int jsonA, "a", "multiplier");
+                bool hasB = KeyInputParser.TryGetJsonInt(doc.RootElement, out int jsonB, "b", "shift", "offset");
+                if (hasA && hasB)
+                {
+                    a = jsonA;
+                    b = jsonB;
+                    return true;
+                }
+                if (!hasA && hasB)
+                {
+                    a = 5;
+                    b = jsonB;
                     return true;
                 }
             }
             catch { }
         }
 
+        // 2. Un solo número entero (ej. "8") -> desplazamiento b = 8, multiplicador por defecto a = 5
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int singleInt))
+        {
+            a = 5;
+            b = singleInt;
+            return true;
+        }
+
+        // 3. Texto con separador: "5,8", "5:8", "5 8" o "5,8,26"
         var parts = trimmed.Split(new[] { ',', ';', ':', ' ', '\t', '|', '/' }, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length >= 2)
         {
             string p0 = parts[0].StartsWith("a=", StringComparison.OrdinalIgnoreCase) ? parts[0][2..] : parts[0];
             string p1 = parts[1].StartsWith("b=", StringComparison.OrdinalIgnoreCase) ? parts[1][2..] : parts[1];
-            if (int.TryParse(p0, NumberStyles.Integer, CultureInfo.InvariantCulture, out a) &&
-                int.TryParse(p1, NumberStyles.Integer, CultureInfo.InvariantCulture, out b))
+            if (int.TryParse(p0, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedA) &&
+                int.TryParse(p1, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedB))
             {
+                a = parsedA;
+                b = parsedB;
+                if (parts.Length >= 3)
+                {
+                    string p2 = parts[2].StartsWith("m=", StringComparison.OrdinalIgnoreCase)
+                        ? parts[2][2..]
+                        : (parts[2].StartsWith("mod=", StringComparison.OrdinalIgnoreCase) ? parts[2][4..] : parts[2]);
+                    if (int.TryParse(p2, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedM) &&
+                        parsedM is 26 or 256)
+                    {
+                        modulus = parsedM;
+                    }
+                }
                 return true;
             }
         }
 
-        if (KeyInputParser.TryDecodeBase64OrHex(trimmed, out byte[] raw) && raw.Length >= 2)
+        // 4. Retrocompatibilidad: Base64 o Hex de 3 bytes [a, b, aInv] (o >= 2 bytes [a, b])
+        if (KeyInputParser.TryDecodeBase64OrHex(trimmed, out byte[] raw) && raw.Length is 2 or 3)
         {
             a = raw[0];
             b = raw[1];
             return true;
         }
 
+        // 5. Si al cifrar se pasa una frase genérica sin dígitos (p. ej. round-trip de catálogo), usar par coprimo canónico (5, 8)
+        if (isEncrypt && !trimmed.Any(char.IsDigit))
+        {
+            a = 5;
+            b = 8;
+            return true;
+        }
+
         return false;
     }
 
-    private static int ModInverse(int a, int m)
+    public static int ModInverse(int a, int m)
     {
         int t = 0, newT = 1;
         int r = m, newR = ((a % m) + m) % m;
@@ -457,7 +831,8 @@ public sealed class EuclidesAffineStrategy : ICryptoStrategy
             (t, newT) = (newT, t - q * newT);
             (r, newR) = (newR, r - q * newR);
         }
-        if (r != 1) throw new CryptographicException($"No existe inverso modular para a={a} mod {m} (gcd={r}).");
+        if (r != 1)
+            throw new CryptographicException($"No existe inverso modular para a={a} mod {m} (gcd={r} != 1; 'a' debe ser coprimo con {m}).");
         if (t < 0) t += m;
         return t;
     }
@@ -476,9 +851,7 @@ public sealed class FisherYatesStrategy : ICryptoStrategy
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
-        byte[] seed = string.IsNullOrWhiteSpace(optionalPassphrase)
-            ? RandomNumberGenerator.GetBytes(32)
-            : SHA256.HashData(Encoding.UTF8.GetBytes(optionalPassphrase));
+        byte[] seed = SymmetricKeyHelper.ResolveStrictEmissionKey(optionalPassphrase, defaultRequiredBytes: 32);
 
         int[] perm = BuildPermutation(plainBytes.Length, seed);
         byte[] cipher = new byte[plainBytes.Length];
@@ -497,9 +870,11 @@ public sealed class FisherYatesStrategy : ICryptoStrategy
 
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
     {
-        byte[] seed = KeyInputParser.ParseRawOrTextKey(secretKeyBase64, expectedBytes: 32, preferBase64WithoutPadding: true);
-        if (seed.Length == 0)
+        string cleaned = SymmetricKeyHelper.SanitizeSecretInput(secretKeyBase64);
+        if (string.IsNullOrWhiteSpace(cleaned))
             throw new CryptographicException("Semilla Fisher-Yates vacía o inválida.");
+
+        byte[] seed = SymmetricKeyHelper.ResolveStrictEmissionKey(cleaned, defaultRequiredBytes: 32);
 
         int[] perm = BuildPermutation(cipherBytes.Length, seed);
         byte[] plain = new byte[cipherBytes.Length];
@@ -510,7 +885,7 @@ public sealed class FisherYatesStrategy : ICryptoStrategy
         {
             AlgorithmCode = Info.Code,
             OutputBytes = plain,
-            SecretKeyBase64 = secretKeyBase64,
+            SecretKeyBase64 = Convert.ToBase64String(seed),
             PublicParametersJson = publicParametersJson,
             Summary = $"Permutación inversa Fisher-Yates completada ({plain.Length} bytes)."
         };
@@ -568,9 +943,7 @@ public sealed class LorenzSz40Strategy : ICryptoStrategy
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
-        byte[] keySeed = string.IsNullOrWhiteSpace(optionalPassphrase)
-            ? RandomNumberGenerator.GetBytes(24)
-            : SHA256.HashData(Encoding.UTF8.GetBytes(optionalPassphrase))[..24];
+        byte[] keySeed = SymmetricKeyHelper.ResolveStrictEmissionKey(optionalPassphrase, defaultRequiredBytes: 24);
 
         byte[] output = ApplyLorenzStream(plainBytes, keySeed);
 
@@ -592,9 +965,11 @@ public sealed class LorenzSz40Strategy : ICryptoStrategy
 
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
     {
-        byte[] keySeed = KeyInputParser.ParseRawOrTextKey(secretKeyBase64, expectedBytes: 24, preferBase64WithoutPadding: true);
-        if (keySeed.Length == 0)
+        string cleaned = SymmetricKeyHelper.SanitizeSecretInput(secretKeyBase64);
+        if (string.IsNullOrWhiteSpace(cleaned))
             throw new CryptographicException("Semilla Lorenz SZ40/42 vacía o inválida.");
+
+        byte[] keySeed = SymmetricKeyHelper.ResolveStrictEmissionKey(cleaned, defaultRequiredBytes: 24);
 
         byte[] plain = ApplyLorenzStream(cipherBytes, keySeed);
 
@@ -602,7 +977,7 @@ public sealed class LorenzSz40Strategy : ICryptoStrategy
         {
             AlgorithmCode = Info.Code,
             OutputBytes = plain,
-            SecretKeyBase64 = secretKeyBase64,
+            SecretKeyBase64 = Convert.ToBase64String(keySeed),
             PublicParametersJson = publicParametersJson,
             Summary = $"Lorenz SZ40/42 flujo revertido ({plain.Length} bytes)."
         };
@@ -621,11 +996,11 @@ public sealed class LorenzSz40Strategy : ICryptoStrategy
         int[] psiPos = new int[5];
         for (int i = 0; i < 5; i++)
         {
-            chiPos[i] = seed[i] % ChiLengths[i];
-            psiPos[i] = seed[5 + i] % PsiLengths[i];
+            chiPos[i] = expanded[i] % ChiLengths[i];
+            psiPos[i] = expanded[5 + i] % PsiLengths[i];
         }
-        int mu61Pos = seed[10] % Mu61Length;
-        int mu37Pos = seed[11] % Mu37Length;
+        int mu61Pos = expanded[10] % Mu61Length;
+        int mu37Pos = expanded[11] % Mu37Length;
 
         byte[] result = new byte[data.Length];
         for (int i = 0; i < data.Length; i++)

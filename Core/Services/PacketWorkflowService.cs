@@ -273,7 +273,9 @@ public static class PacketWorkflowService
             ? parsed.Manifest.KeyRef.KeyId.Trim()
             : (pubParams.TryGetValue("keyId", out var pubKid) && !string.IsNullOrWhiteSpace(pubKid)
                 ? pubKid.Trim()
-                : null);
+                : (isV3Local && !string.Equals(parsed.Manifest.ProducerNode, NodeRuntimeState.CurrentNodeId, StringComparison.OrdinalIgnoreCase)
+                    ? parsed.Manifest.PacketId
+                    : null));
 
         string keyRefDisplay = lookupKeyId ?? $"owner={parsed.Manifest.ProducerNode}";
         string preferredOwner = isV3Local
@@ -343,27 +345,30 @@ public static class PacketWorkflowService
         if (manualSecretInput == null && !skipAutoKeyLookup)
         {
             var localMatch = db.RegistrosCifrados.AsNoTracking().FirstOrDefault(r =>
-                (lookupKeyId != null && r.PacketId == lookupKeyId) || r.PacketId == parsed.Manifest.PacketId);
+                (lookupKeyId != null && (r.PacketId == lookupKeyId || r.LinkDescifradoRemoto == lookupKeyId)) ||
+                r.PacketId == parsed.Manifest.PacketId);
 
             if (localMatch != null && !string.IsNullOrWhiteSpace(localMatch.LlaveSecretaBase64))
             {
+                string cleanLocalSecret = SymmetricKeyHelper.UnprotectSecretFromStorage(localMatch.LlaveSecretaBase64);
                 string effPubJson = string.IsNullOrWhiteSpace(pubJson) || pubJson == "{}"
                     ? localMatch.ParametrosPublicosJson
                     : pubJson;
 
                 try
                 {
-                    var decCtx = new DecryptionContext(
+                    var decCtx = new CryptoExecutionContext(
                         PacketId: parsed.Manifest.PacketId,
                         RequestId: parsed.Manifest.RequestId,
                         OriginalFileName: effectiveFileName,
-                        OriginalExtension: effectiveExt);
+                        OriginalExtension: effectiveExt,
+                        KeyId: lookupKeyId);
 
-                    var decRes = CryptoCatalog.GetStrategy(algCode).Decrypt(parsed.PayloadBytes, localMatch.LlaveSecretaBase64, effPubJson, decCtx);
+                    var decRes = CryptoCatalog.GetStrategy(algCode).Decrypt(parsed.PayloadBytes, cleanLocalSecret, effPubJson, decCtx);
                     string? verSummary = algCode is "HASHSHA" or "HMACSHA256" || !decRes.Success ? decRes.Summary : null;
                     return await CompleteDecryptionAndPersistAsync(
                         db, sol, parsed.Manifest.PacketId, effectiveFileName, effectiveExt, parsed.PayloadBytes,
-                        decRes.OutputBytes, algCode, effPubJson, localMatch.LlaveSecretaBase64, keyRefDisplay,
+                        decRes.OutputBytes, algCode, effPubJson, cleanLocalSecret, keyRefDisplay,
                         parsed.Manifest.ProducerNode, parsed.Manifest.ManifestSignatureBase64, hops,
                         parsed.SignatureValid && parsed.IntegrityValid, true, verSummary, decRes.Success, triggeredBy, ct);
                 }
@@ -560,14 +565,16 @@ public static class PacketWorkflowService
         // Respaldo automático en local (KeyInputParser + alias tolerantes)
         try
         {
-            var decCtx = new DecryptionContext(
+            var decCtx = new CryptoExecutionContext(
                 PacketId: parsed.Manifest.PacketId,
                 RequestId: parsed.Manifest.RequestId,
                 OriginalFileName: effectiveFileName,
-                OriginalExtension: effectiveExt);
+                OriginalExtension: effectiveExt,
+                KeyId: lookupKeyId);
 
+            string cleanManualSecret = SymmetricKeyHelper.UnprotectSecretFromStorage(manualSecretInput);
             var strategy = CryptoCatalog.GetStrategy(algCode);
-            var decRes = strategy.Decrypt(parsed.PayloadBytes, manualSecretInput ?? string.Empty, effectiveModalPubJson, decCtx);
+            var decRes = strategy.Decrypt(parsed.PayloadBytes, cleanManualSecret, effectiveModalPubJson, decCtx);
 
             if (algCode == "HMACSHA256" && !decRes.Success)
             {
@@ -947,7 +954,7 @@ public static class PacketWorkflowService
         Dictionary<string, string> pubParams)
     {
         string normAlg = algCode.Trim().ToUpperInvariant();
-        string trimmed = (rawSecretInput ?? string.Empty).Trim();
+        string trimmed = SymmetricKeyHelper.SanitizeSecretInput(rawSecretInput);
 
         if (normAlg == "HASHSHA")
         {
@@ -994,40 +1001,15 @@ public static class PacketWorkflowService
             if (pubParams.TryGetValue("modulus", out var modVal) && !string.IsNullOrWhiteSpace(modVal))
                 opts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["modulus"] = modVal.Trim() };
 
-            if (trimmed.StartsWith('{'))
+            if (EuclidesAffineStrategy.TryParseAffineParameters(trimmed, null, isEncrypt: false, out int parsedA, out int parsedB, out int parsedMod))
             {
-                try
-                {
-                    using var doc = JsonDocument.Parse(trimmed);
-                    if (KeyInputParser.TryGetJsonInt(doc.RootElement, out int aJson, "a") &&
-                        KeyInputParser.TryGetJsonInt(doc.RootElement, out int bJson, "b"))
-                    {
-                        return (new Dictionary<string, string>(StringComparer.Ordinal)
-                        {
-                            ["a"] = aJson.ToString(CultureInfo.InvariantCulture),
-                            ["b"] = bJson.ToString(CultureInfo.InvariantCulture)
-                        }, opts);
-                    }
-                }
-                catch { }
-            }
+                if (opts == null)
+                    opts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["modulus"] = parsedMod.ToString(CultureInfo.InvariantCulture) };
 
-            var parts = trimmed.Split(new[] { ',', ';', ':', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 2)
-            {
                 return (new Dictionary<string, string>(StringComparer.Ordinal)
                 {
-                    ["a"] = parts[0].Trim(),
-                    ["b"] = parts[1].Trim()
-                }, opts);
-            }
-
-            if (KeyInputParser.TryDecodeBase64OrHex(trimmed, out byte[] raw) && raw.Length >= 2)
-            {
-                return (new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["a"] = raw[0].ToString(CultureInfo.InvariantCulture),
-                    ["b"] = raw[1].ToString(CultureInfo.InvariantCulture)
+                    ["a"] = parsedA.ToString(CultureInfo.InvariantCulture),
+                    ["b"] = parsedB.ToString(CultureInfo.InvariantCulture)
                 }, opts);
             }
 
@@ -1081,30 +1063,13 @@ public static class PacketWorkflowService
 
     private static byte[] ResolveRawSymmetricSecretBytesForV2(string algCode, string secretBase64OrPassphrase)
     {
-        if (KeyInputParser.TryDecodeFlexibleBase64(secretBase64OrPassphrase.Trim(), out byte[] decoded))
-        {
-            if (algCode == "AESGCM" && decoded.Length is 16 or 32) return decoded;
-            if (algCode == "DES" && decoded.Length == 8) return decoded;
-            if (algCode == "TRIPLEDES" && decoded.Length is 16 or 24) return decoded;
-            if (algCode == "CHACHA20" && decoded.Length == 32) return decoded;
-        }
-
-        if (KeyInputParser.TryDecodeHex(secretBase64OrPassphrase.Trim(), out byte[] hexBytes))
-        {
-            if (algCode == "AESGCM" && hexBytes.Length is 16 or 32) return hexBytes;
-            if (algCode == "DES" && hexBytes.Length == 8) return hexBytes;
-            if (algCode == "TRIPLEDES" && hexBytes.Length is 16 or 24) return hexBytes;
-            if (algCode == "CHACHA20" && hexBytes.Length == 32) return hexBytes;
-        }
-
-        byte[] utf8 = Encoding.UTF8.GetBytes(secretBase64OrPassphrase);
         return algCode switch
         {
-            "AESGCM" => SHA256.HashData(utf8),
-            "DES" => SHA256.HashData(utf8)[..8],
-            "TRIPLEDES" => SHA256.HashData(utf8)[..24],
-            "CHACHA20" => SHA256.HashData(utf8),
-            _ => utf8
+            "AESGCM" => SymmetricKeyHelper.ResolveStrictEmissionKey(secretBase64OrPassphrase, defaultRequiredBytes: 32, allowAes128: true),
+            "DES" => SymmetricKeyHelper.ResolveStrictEmissionKey(secretBase64OrPassphrase, defaultRequiredBytes: 8),
+            "TRIPLEDES" => SymmetricKeyHelper.ResolveStrictEmissionKey(secretBase64OrPassphrase, defaultRequiredBytes: 24),
+            "CHACHA20" => SymmetricKeyHelper.ResolveStrictEmissionKey(secretBase64OrPassphrase, defaultRequiredBytes: 32),
+            _ => Encoding.UTF8.GetBytes(SymmetricKeyHelper.SanitizeSecretInput(secretBase64OrPassphrase))
         };
     }
 

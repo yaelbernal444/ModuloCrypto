@@ -47,8 +47,14 @@ public static class V2NetworkClient
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = false,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.Never
     };
+
+    public static byte[] SerializeCryptoRequestUtf8<T>(T requestPayload) =>
+        Encoding.UTF8.GetBytes(JsonSerializer.Serialize(requestPayload, JsonOpts));
 
     private static DateTime _lastAutoSubnetScanUtc = DateTime.MinValue;
     public static readonly TimeSpan AutoScanCooldown = TimeSpan.FromMinutes(5);
@@ -508,6 +514,7 @@ public static class V2NetworkClient
 
         var fwdReq = new V2CryptoForwardRequest
         {
+            Version = "2.0",
             RequestId = requestId,
             PacketId = packetId,
             RequesterNode = NodeRuntimeState.CurrentNodeId,
@@ -522,7 +529,7 @@ public static class V2NetworkClient
             TimestampUtc = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         };
 
-        byte[] rawRequestBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(fwdReq));
+        byte[] rawRequestBytes = SerializeCryptoRequestUtf8(fwdReq);
         string requestSigBase64 = V2CertificateService.SignDataPss(rawRequestBytes);
         string requesterCertPem = V2CertificateService.ExportPublicCertPem();
         string uploadFileName = string.IsNullOrWhiteSpace(fileName) ? "payload.bin" : fileName;
@@ -666,6 +673,7 @@ public static class V2NetworkClient
 
         var invReq = new V2CryptoInverseRequest
         {
+            Version = "2.0",
             RequestId = requestId,
             PacketId = packetId,
             RequesterNode = NodeRuntimeState.CurrentNodeId,
@@ -679,7 +687,7 @@ public static class V2NetworkClient
             TimestampUtc = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         };
 
-        byte[] rawRequestBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(invReq));
+        byte[] rawRequestBytes = SerializeCryptoRequestUtf8(invReq);
         string requestSigBase64 = V2CertificateService.SignDataPss(rawRequestBytes);
         string requesterCertPem = V2CertificateService.ExportPublicCertPem();
         bool isZipPackage = cipherOrPackageBytes.Length >= 4 &&

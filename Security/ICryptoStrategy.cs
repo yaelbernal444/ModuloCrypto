@@ -14,14 +14,32 @@ public sealed class CryptoAlgorithmInfo
 }
 
 /// <summary>
-/// Contexto explícito de descifrado para pasar PacketId, RequestId, OriginalFileName y OriginalExtension
-/// sin inyectar ni contaminar jamás el diccionario publicParameters del manifiesto.
+/// Contexto explícito de ejecución criptográfica (cifrado y descifrado) para transportar PacketId, RequestId,
+/// OriginalFileName, OriginalExtension y KeyId sin inyectar ni contaminar jamás publicParameters del manifiesto.
+/// </summary>
+public sealed record CryptoExecutionContext(
+    string? PacketId = null,
+    string? RequestId = null,
+    string? OriginalFileName = null,
+    string? OriginalExtension = null,
+    string? KeyId = null);
+
+/// <summary>
+/// Alias retrocompatible con llamadas existentes que construyen DecryptionContext.
 /// </summary>
 public sealed record DecryptionContext(
     string? PacketId = null,
     string? RequestId = null,
     string? OriginalFileName = null,
-    string? OriginalExtension = null);
+    string? OriginalExtension = null,
+    string? KeyId = null)
+{
+    public CryptoExecutionContext ToExecutionContext() =>
+        new(PacketId, RequestId, OriginalFileName, OriginalExtension, KeyId);
+
+    public static implicit operator CryptoExecutionContext?(DecryptionContext? ctx) =>
+        ctx?.ToExecutionContext();
+}
 
 public sealed class CryptoOperationResult
 {
@@ -40,14 +58,24 @@ public interface ICryptoStrategy
 
     CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null);
 
-    CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase, string? packetId)
+    CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase, CryptoExecutionContext? context)
         => Encrypt(plainBytes, optionalPassphrase);
+
+    CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase, string? packetId)
+        => Encrypt(plainBytes, optionalPassphrase, new CryptoExecutionContext(PacketId: packetId));
 
     CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson);
 
     CryptoOperationResult Decrypt(
         byte[] cipherBytes,
+        string secretKeyOrPassphrase,
+        string publicParametersJson,
+        CryptoExecutionContext? context) => Decrypt(cipherBytes, secretKeyOrPassphrase, publicParametersJson);
+
+    CryptoOperationResult Decrypt(
+        byte[] cipherBytes,
         string secretKeyBase64,
         string publicParametersJson,
-        DecryptionContext? context) => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson);
+        DecryptionContext? context)
+        => Decrypt(cipherBytes, secretKeyBase64, publicParametersJson, context?.ToExecutionContext());
 }

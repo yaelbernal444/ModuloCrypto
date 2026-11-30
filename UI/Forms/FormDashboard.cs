@@ -73,6 +73,7 @@ public partial class FormDashboard : Form
     private Label _lblMetaSignatureBadge = null!;
     private TextBox _txtMetaHops = null!;
     private TextBox _txtMetaKeyRef = null!;
+    private TextBox _txtMetaSecretKey = null!;
     private TextBox _txtMetaPublicJson = null!;
     private ComboBox _cmbTargetPeer = null!;
 
@@ -1074,11 +1075,12 @@ public partial class FormDashboard : Form
         {
             Dock = DockStyle.Top,
             AutoSize = true,
-            ColumnCount = 2,
+            ColumnCount = 3,
             RowCount = 1,
             BackColor = HologramTheme.PanelGlass
         };
         metaHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        metaHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         metaHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
         var lblMetaTitle = new Label
@@ -1091,6 +1093,17 @@ public partial class FormDashboard : Form
             BackColor = HologramTheme.PanelGlass,
             AutoEllipsis = false
         };
+
+        var btnCopySecretKey = new NeonButton
+        {
+            Text = "🔑 Copiar Clave",
+            Variant = NeonButtonVariant.Cyan,
+            CornerRadius = 7,
+            Margin = new Padding(4, 1, 4, 1)
+        };
+        btnCopySecretKey.FitToText(minWidth: 122, height: 26);
+        btnCopySecretKey.Click += (_, _) => HandleCopyActiveSecretKey();
+
         _lblMetaSignatureBadge = new Label
         {
             Text = "● X.509 Activo",
@@ -1102,28 +1115,31 @@ public partial class FormDashboard : Form
             BackColor = HologramTheme.PanelGlass
         };
         metaHeader.Controls.Add(lblMetaTitle, 0, 0);
-        metaHeader.Controls.Add(_lblMetaSignatureBadge, 1, 0);
+        metaHeader.Controls.Add(btnCopySecretKey, 1, 0);
+        metaHeader.Controls.Add(_lblMetaSignatureBadge, 2, 0);
 
         var metaGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 5,
+            RowCount = 6,
             Padding = new Padding(0, 6, 0, 0),
             BackColor = HologramTheme.PanelGlass
         };
         metaGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 124));
         metaGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        metaGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        metaGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        metaGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        metaGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        metaGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        metaGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        metaGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        metaGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        metaGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         metaGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         _txtMetaPacketId = AddMetaRow(metaGrid, 0, "Packet ID", "---");
         _txtMetaRootNode = AddMetaRow(metaGrid, 1, NodeRuntimeState.IsV2 ? "Productor" : "Nodo Raíz", NodeRuntimeState.CurrentNodeId);
         _txtMetaHops = AddMetaRow(metaGrid, 2, "Ruta", NodeRuntimeState.CurrentNodeId);
         _txtMetaKeyRef = AddMetaRow(metaGrid, 3, NodeRuntimeState.IsV2 ? "KeyRef" : "Link Remoto", $"owner={NodeRuntimeState.CurrentNodeId}");
+        _txtMetaSecretKey = AddMetaRow(metaGrid, 4, "Clave Base64", "---");
 
         var lblPub = new Label
         {
@@ -1138,8 +1154,8 @@ public partial class FormDashboard : Form
         _txtMetaPublicJson = HologramTheme.CreateDarkTextBox(multiline: true, readOnly: true, mono: true);
         _txtMetaPublicJson.Dock = DockStyle.Fill;
         _txtMetaPublicJson.Text = "{}";
-        metaGrid.Controls.Add(lblPub, 0, 4);
-        metaGrid.Controls.Add(_txtMetaPublicJson, 1, 4);
+        metaGrid.Controls.Add(lblPub, 0, 5);
+        metaGrid.Controls.Add(_txtMetaPublicJson, 1, 5);
 
         metaCard.Controls.Add(metaGrid);
         metaCard.Controls.Add(metaHeader);
@@ -1437,6 +1453,7 @@ public partial class FormDashboard : Form
             _txtMetaKeyRef.Text = NodeRuntimeState.IsV2
                 ? $"owner={NodeRuntimeState.CurrentNodeId}"
                 : $"owner={NodeRuntimeState.CurrentNodeId}";
+        if (_txtMetaSecretKey != null) _txtMetaSecretKey.Text = "---";
         if (_txtMetaPublicJson != null) _txtMetaPublicJson.Text = "{}";
         if (_lblMetaSignatureBadge != null)
         {
@@ -1638,9 +1655,56 @@ public partial class FormDashboard : Form
                 }
             }
 
+            string effectivePassphrase = _txtPassphrase.Text.Trim();
+            if (string.Equals(algInfo.Code, "EUCLIDESAFFINE", StringComparison.OrdinalIgnoreCase))
+            {
+                bool hasExplicitPair =
+                    !string.IsNullOrWhiteSpace(effectivePassphrase) &&
+                    (effectivePassphrase.StartsWith('{') ||
+                     effectivePassphrase.IndexOfAny(new[] { ',', ';', ':', ' ', '|', '/' }) >= 0);
+
+                if (!hasExplicitPair)
+                {
+                    var affineModal = PromptV2SecretsModal(
+                        "EUCLIDESAFFINE",
+                        operation: "forward",
+                        producerNode: NodeRuntimeState.CurrentNodeId,
+                        sourceNode: NodeRuntimeState.CurrentNodeId,
+                        sigValid: true,
+                        prefillSecret: effectivePassphrase);
+
+                    if (affineModal == null)
+                        return;
+
+                    effectivePassphrase = affineModal.LocalSecretKeyString;
+                    _txtPassphrase.Text = effectivePassphrase;
+                }
+            }
+            else if (string.Equals(algInfo.Code, "CAESAR", StringComparison.OrdinalIgnoreCase) &&
+                     string.IsNullOrWhiteSpace(effectivePassphrase))
+            {
+                var caesarModal = PromptV2SecretsModal(
+                    "CAESAR",
+                    operation: "forward",
+                    producerNode: NodeRuntimeState.CurrentNodeId,
+                    sourceNode: NodeRuntimeState.CurrentNodeId,
+                    sigValid: true,
+                    prefillSecret: "3");
+
+                if (caesarModal == null)
+                    return;
+
+                effectivePassphrase = caesarModal.LocalSecretKeyString;
+                _txtPassphrase.Text = effectivePassphrase;
+            }
+
             string packetId = Guid.NewGuid().ToString("D").ToLowerInvariant();
             var strategy = CryptoCatalog.GetStrategy(algInfo.Code);
-            var result = strategy.Encrypt(_currentBytes, _txtPassphrase.Text, NodeRuntimeState.IsV2 ? packetId : null);
+            var execCtx = new CryptoExecutionContext(
+                PacketId: NodeRuntimeState.IsV2 ? packetId : null,
+                OriginalFileName: _currentFileName,
+                OriginalExtension: _currentExtension);
+            var result = strategy.Encrypt(_currentBytes, effectivePassphrase, execCtx);
 
             string producerNode;
             string rootSignature;
@@ -1740,16 +1804,28 @@ public partial class FormDashboard : Form
             return;
         }
 
-        string keyToUse = string.IsNullOrWhiteSpace(_activeRecord.LlaveSecretaBase64)
-            ? _txtPassphrase.Text
-            : _activeRecord.LlaveSecretaBase64;
+        string storedClean = SymmetricKeyHelper.UnprotectSecretFromStorage(_activeRecord.LlaveSecretaBase64);
+        string keyToUse = !string.IsNullOrWhiteSpace(_txtPassphrase.Text)
+            ? SymmetricKeyHelper.UnprotectSecretFromStorage(_txtPassphrase.Text)
+            : storedClean;
 
         var ctx = new DecryptionContext(
             PacketId: _activeRecord.PacketId,
             OriginalFileName: _activeRecord.NombreArchivo,
-            OriginalExtension: _activeRecord.Extension);
+            OriginalExtension: _activeRecord.Extension,
+            KeyId: _activeRecord.LinkDescifradoRemoto);
 
-        ExecuteDecryption(_activeRecord.AlgoritmoCodigo, _currentBytes, keyToUse, _activeRecord.ParametrosPublicosJson, ctx);
+        if (!ExecuteDecryption(_activeRecord.AlgoritmoCodigo, _currentBytes, keyToUse, _activeRecord.ParametrosPublicosJson, ctx, showErrorMessageBox: false, out string? firstErr))
+        {
+            if (!string.IsNullOrWhiteSpace(storedClean) && !string.Equals(keyToUse, storedClean, StringComparison.Ordinal))
+            {
+                if (ExecuteDecryption(_activeRecord.AlgoritmoCodigo, _currentBytes, storedClean, _activeRecord.ParametrosPublicosJson, ctx, showErrorMessageBox: true, out _))
+                    return;
+            }
+
+            HologramDialog.ShowError(this, $"Error al descifrar ({_activeRecord.AlgoritmoCodigo}):\n{firstErr}",
+                "ModuloCrypto — Error de Descifrado");
+        }
     }
 
     private async Task HandleRemoteDecryptActionV1Async()
@@ -2270,145 +2346,8 @@ public partial class FormDashboard : Form
     private static (Dictionary<string, string>? Secrets, Dictionary<string, string>? Options) BuildV2SecretsAndOptionsFromInput(
         string algCode,
         string? rawSecretInput,
-        Dictionary<string, string> pubParams)
-    {
-        string normAlg = algCode.Trim().ToUpperInvariant();
-        string trimmed = (rawSecretInput ?? string.Empty).Trim();
-
-        if (normAlg == "HASHSHA")
-        {
-            string hAlg = pubParams.TryGetValue("hashAlgorithm", out var pubH) && !string.IsNullOrWhiteSpace(pubH)
-                ? pubH.Trim()
-                : "SHA-256";
-            return (null, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["hashAlgorithm"] = hAlg });
-        }
-
-        if (normAlg == "HMACSHA256")
-        {
-            string mAlg = pubParams.TryGetValue("macAlgorithm", out var pubM) && !string.IsNullOrWhiteSpace(pubM)
-                ? pubM.Trim()
-                : "HMAC-SHA256";
-            var opts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["macAlgorithm"] = mAlg };
-            var sec = string.IsNullOrWhiteSpace(trimmed)
-                ? null
-                : new Dictionary<string, string>(StringComparer.Ordinal) { ["key"] = trimmed };
-            return (sec, opts);
-        }
-
-        if (normAlg is "RSA" or "ECC" or "DIFFIEHELLMAN" or "DIGITALSIG" or "QUANTUMPQC" or "LAGRANGESHAMIR" or "MILLERRABIN")
-        {
-            return (null, null);
-        }
-
-        if (string.IsNullOrWhiteSpace(trimmed))
-            return (null, null);
-
-        if (normAlg == "CAESAR")
-        {
-            string shiftStr = KeyInputParser.TryParseIntegerKey(trimmed, out int shiftVal)
-                ? shiftVal.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                : trimmed;
-            Dictionary<string, string>? opts = null;
-            if (pubParams.TryGetValue("alphabet", out var alph) && !string.IsNullOrWhiteSpace(alph))
-                opts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["alphabet"] = alph.Trim() };
-            return (new Dictionary<string, string>(StringComparer.Ordinal) { ["shift"] = shiftStr }, opts);
-        }
-
-        if (normAlg == "EUCLIDESAFFINE")
-        {
-            Dictionary<string, string>? opts = null;
-            if (pubParams.TryGetValue("modulus", out var modVal) && !string.IsNullOrWhiteSpace(modVal))
-                opts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["modulus"] = modVal.Trim() };
-
-            if (trimmed.StartsWith('{'))
-            {
-                try
-                {
-                    using var doc = JsonDocument.Parse(trimmed);
-                    if (KeyInputParser.TryGetJsonInt(doc.RootElement, out int aJson, "a") &&
-                        KeyInputParser.TryGetJsonInt(doc.RootElement, out int bJson, "b"))
-                    {
-                        return (new Dictionary<string, string>(StringComparer.Ordinal)
-                        {
-                            ["a"] = aJson.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                            ["b"] = bJson.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                        }, opts);
-                    }
-                }
-                catch { }
-            }
-
-            var parts = trimmed.Split(new[] { ',', ';', ':', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 2)
-            {
-                return (new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["a"] = parts[0].Trim(),
-                    ["b"] = parts[1].Trim()
-                }, opts);
-            }
-
-            if (KeyInputParser.TryDecodeBase64OrHex(trimmed, out byte[] raw) && raw.Length >= 2)
-            {
-                return (new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["a"] = raw[0].ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    ["b"] = raw[1].ToString(System.Globalization.CultureInfo.InvariantCulture)
-                }, opts);
-            }
-
-            return (new Dictionary<string, string>(StringComparer.Ordinal) { ["key"] = trimmed }, opts);
-        }
-
-        if (normAlg == "FISHERYATES")
-            return (new Dictionary<string, string>(StringComparer.Ordinal) { ["seed"] = trimmed }, null);
-
-        if (normAlg == "LORENZSZ40")
-            return (new Dictionary<string, string>(StringComparer.Ordinal) { ["wheelStarts"] = trimmed }, null);
-
-        if (normAlg == "LSBSTEGO")
-            return (new Dictionary<string, string>(StringComparer.Ordinal) { ["password"] = trimmed }, null);
-
-        if (normAlg is "AESGCM" or "DES" or "TRIPLEDES" or "CHACHA20")
-        {
-            byte[] symBytes = ResolveRawSymmetricSecretBytesForV2(normAlg, trimmed);
-            string symB64 = Convert.ToBase64String(symBytes);
-            CryptographicOperations.ZeroMemory(symBytes);
-            return (new Dictionary<string, string>(StringComparer.Ordinal) { ["key"] = symB64 }, null);
-        }
-
-        // VIGENERE, XORASM, DFTSPECTRAL y genéricos
-        return (new Dictionary<string, string>(StringComparer.Ordinal) { ["key"] = trimmed }, null);
-    }
-
-    private static byte[] ResolveRawSymmetricSecretBytesForV2(string algCode, string secretBase64OrPassphrase)
-    {
-        if (KeyInputParser.TryDecodeFlexibleBase64(secretBase64OrPassphrase.Trim(), out byte[] decoded))
-        {
-            if (algCode == "AESGCM" && decoded.Length is 16 or 32) return decoded;
-            if (algCode == "DES" && decoded.Length == 8) return decoded;
-            if (algCode == "TRIPLEDES" && decoded.Length is 16 or 24) return decoded;
-            if (algCode == "CHACHA20" && decoded.Length == 32) return decoded;
-        }
-
-        if (KeyInputParser.TryDecodeHex(secretBase64OrPassphrase.Trim(), out byte[] hexBytes))
-        {
-            if (algCode == "AESGCM" && hexBytes.Length is 16 or 32) return hexBytes;
-            if (algCode == "DES" && hexBytes.Length == 8) return hexBytes;
-            if (algCode == "TRIPLEDES" && hexBytes.Length is 16 or 24) return hexBytes;
-            if (algCode == "CHACHA20" && hexBytes.Length == 32) return hexBytes;
-        }
-
-        byte[] utf8 = Encoding.UTF8.GetBytes(secretBase64OrPassphrase);
-        return algCode switch
-        {
-            "AESGCM" => SHA256.HashData(utf8),
-            "DES" => SHA256.HashData(utf8)[..8],
-            "TRIPLEDES" => SHA256.HashData(utf8)[..24],
-            "CHACHA20" => SHA256.HashData(utf8),
-            _ => utf8
-        };
-    }
+        Dictionary<string, string> pubParams) =>
+        PacketWorkflowService.BuildV2SecretsAndOptionsFromInput(algCode, rawSecretInput, pubParams);
 
     private bool ExecuteDecryption(
         string algCode,
@@ -2745,6 +2684,44 @@ public partial class FormDashboard : Form
         }
     }
 
+    private void HandleCopyActiveSecretKey()
+    {
+        if (_activeRecord == null)
+        {
+            HologramDialog.ShowInfo(this,
+                "Primero cifra un paquete o selecciona un registro en Consultas para copiar su clave.",
+                "Copiar Clave");
+            return;
+        }
+
+        string cleanKey = SymmetricKeyHelper.UnprotectSecretFromStorage(_activeRecord.LlaveSecretaBase64);
+        if (string.IsNullOrWhiteSpace(cleanKey))
+        {
+            HologramDialog.ShowInfo(this,
+                $"El paquete {_activeRecord.PacketId} ({_activeRecord.AlgoritmoCodigo}) no almacena una clave secreta local (custodiada en {(_activeRecord.NodoRaiz ?? "nodo dueño")}).",
+                "Clave No Disponible en Local");
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(cleanKey);
+        }
+        catch { }
+
+        string typedPass = _txtPassphrase.Text.Trim();
+        string passNote = !string.IsNullOrWhiteSpace(typedPass) && !string.Equals(typedPass, cleanKey, StringComparison.Ordinal)
+            ? $"\n• Frase/entrada usada: {typedPass}"
+            : string.Empty;
+
+        HologramDialog.ShowSuccess(this,
+            $"Clave copiada al portapapeles para compartir con el receptor:\n\n" +
+            $"• Algoritmo : {_activeRecord.AlgoritmoCodigo}\n" +
+            $"• Packet ID : {_activeRecord.PacketId}\n" +
+            $"• Clave exacta (Base64 / Secreto):\n{cleanKey}{passNote}",
+            $"Clave Lista para Compartir — {_activeRecord.AlgoritmoCodigo}");
+    }
+
     private void UpdateMetadataPanel(RegistroCifrado r, bool signatureValid, bool hasSignature = true)
     {
         var hops = V2PacketZipService.TryDeserializeHops(r.RutaSaltosJson);
@@ -2758,6 +2735,14 @@ public partial class FormDashboard : Form
         _txtMetaKeyRef.Text = NodeRuntimeState.IsV2
             ? $"{r.LinkDescifradoRemoto} ({r.NodoRaiz})"
             : r.LinkDescifradoRemoto;
+
+        if (_txtMetaSecretKey != null)
+        {
+            string cleanKey = SymmetricKeyHelper.UnprotectSecretFromStorage(r.LlaveSecretaBase64);
+            _txtMetaSecretKey.Text = string.IsNullOrWhiteSpace(cleanKey)
+                ? "(Sin llave local / custodia remota)"
+                : cleanKey;
+        }
 
         try
         {

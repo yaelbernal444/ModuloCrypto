@@ -422,6 +422,7 @@ public sealed class V2ApiHostService : IAsyncDisposable
             nodeHeader = string.IsNullOrWhiteSpace(fwdReq.RequesterNode) ? nodeHeader : fwdReq.RequesterNode;
 
             ValidateCommonCryptoRequestMetadata(
+                fwdReq.Version,
                 fwdReq.RequestId,
                 fwdReq.RequesterNode,
                 fwdReq.TargetNode,
@@ -508,6 +509,7 @@ public sealed class V2ApiHostService : IAsyncDisposable
             nodeHeader = string.IsNullOrWhiteSpace(invReq.RequesterNode) ? nodeHeader : invReq.RequesterNode;
 
             ValidateCommonCryptoRequestMetadata(
+                invReq.Version,
                 invReq.RequestId,
                 invReq.RequesterNode,
                 invReq.TargetNode,
@@ -572,6 +574,7 @@ public sealed class V2ApiHostService : IAsyncDisposable
     /// - requestId no repetido (409 E-DUPLICATE).
     /// </summary>
     private static void ValidateCommonCryptoRequestMetadata(
+        string? version,
         string requestId,
         string requesterNode,
         string? targetNode,
@@ -581,6 +584,14 @@ public sealed class V2ApiHostService : IAsyncDisposable
         string remoteIp,
         bool checkReplay)
     {
+        if (string.IsNullOrWhiteSpace(version) || !string.Equals(version.Trim(), "2.0", StringComparison.Ordinal))
+        {
+            throw new PacketValidationException(
+                "E-VERSION",
+                400,
+                $"Versión de protocolo '{version}' no soportada o ausente en 'request' (se requiere '2.0').");
+        }
+
         using var requesterCert = V2CertificateService.LoadCertificateFromPemOrBase64(requesterCertPem);
         if (!V2CertificateService.ValidateCertificateMetadata(requesterCert, requesterNode, out string certErr))
             throw new PacketValidationException("E-CERT", 422, certErr);
@@ -717,6 +728,9 @@ public sealed class V2ApiHostService : IAsyncDisposable
         string? fileName,
         string requesterCertPem)
     {
+        if (string.IsNullOrWhiteSpace(req.Version) || !string.Equals(req.Version.Trim(), "2.0", StringComparison.Ordinal))
+            throw new PacketValidationException("E-VERSION", 400, $"Versión de protocolo '{req.Version}' no soportada (se requiere '2.0').");
+
         using var requesterCert = V2CertificateService.LoadCertificateFromPemOrBase64(requesterCertPem);
         string packetId = Guid.TryParse(req.PacketId, out Guid g)
             ? g.ToString("D").ToLowerInvariant()
@@ -752,23 +766,8 @@ public sealed class V2ApiHostService : IAsyncDisposable
         {
             // Tabla 4.2 AESGCM: keySizeBits ("128" o "256"), nonceBase64 (12 B), tagBase64 (16 B), AAD = Encoding.UTF8.GetBytes(packetId)
             int keyBytesLen = resolvedKeySizeBits == 128 ? 16 : 32;
-            if (!string.IsNullOrWhiteSpace(incomingKeyInput))
-            {
-                var candidates = SymmetricKeyHelper.BuildCandidateKeys(incomingKeyInput, keyBytesLen, "AESGCM");
-                try
-                {
-                    rawKeyBytes = candidates[0].ToArray();
-                    keyBytesLen = rawKeyBytes.Length;
-                }
-                finally
-                {
-                    SymmetricKeyHelper.ZeroCandidateKeys(candidates);
-                }
-            }
-            else
-            {
-                rawKeyBytes = RandomNumberGenerator.GetBytes(keyBytesLen);
-            }
+            rawKeyBytes = SymmetricKeyHelper.ResolveStrictEmissionKey(incomingKeyInput, defaultRequiredBytes: keyBytesLen, allowAes128: true);
+            keyBytesLen = rawKeyBytes.Length;
 
             byte[] nonce = RandomNumberGenerator.GetBytes(12);
             byte[] tag = new byte[16];
@@ -786,29 +785,14 @@ public sealed class V2ApiHostService : IAsyncDisposable
         }
         else if (algCode == "DES")
         {
-            // Tabla 4.2 DES: mode="CBC", padding="PKCS7", ivBase64 (8 B), clave de 8 bytes
+            // Tabla 4.2 DES: mode="CBC", padding="PKCS7", ivBase64 (8 B), clave de 8 bytes no débil
             using var des = DES.Create();
             des.Mode = CipherMode.CBC;
             des.Padding = PaddingMode.PKCS7;
 
-            if (!string.IsNullOrWhiteSpace(incomingKeyInput))
-            {
-                var candidates = SymmetricKeyHelper.BuildCandidateKeys(incomingKeyInput, 8, "DES");
-                try
-                {
-                    rawKeyBytes = candidates[0].ToArray();
-                    des.Key = rawKeyBytes;
-                }
-                finally
-                {
-                    SymmetricKeyHelper.ZeroCandidateKeys(candidates);
-                }
-            }
-            else
-            {
-                des.GenerateKey();
-                rawKeyBytes = des.Key;
-            }
+            rawKeyBytes = SymmetricKeyHelper.ResolveStrictEmissionKey(incomingKeyInput, defaultRequiredBytes: 8);
+            SymmetricKeyHelper.EnsureValidDesKeyInPlace(rawKeyBytes);
+            des.Key = rawKeyBytes;
             des.GenerateIV();
 
             cipherBytes = des.EncryptCbc(plainPayload, des.IV, PaddingMode.PKCS7);
@@ -834,7 +818,12 @@ public sealed class V2ApiHostService : IAsyncDisposable
         else
         {
             var strategy = CryptoCatalog.GetStrategy(algCode);
-            var res = strategy.Encrypt(plainPayload, incomingKeyInput, packetId);
+            var execCtx = new CryptoExecutionContext(
+                PacketId: packetId,
+                RequestId: requestId,
+                OriginalFileName: string.IsNullOrWhiteSpace(fileName) ? req.OriginalFileName : fileName,
+                OriginalExtension: req.OriginalExtension);
+            var res = strategy.Encrypt(plainPayload, incomingKeyInput, execCtx);
             cipherBytes = res.OutputBytes;
             rawKeyBytes = Encoding.UTF8.GetBytes(res.SecretKeyBase64);
             foreach (var kv in V2PacketZipService.ParseFlatPublicParameters(res.PublicParametersJson))
@@ -935,6 +924,9 @@ public sealed class V2ApiHostService : IAsyncDisposable
         byte[] cipherOrPackageBytes,
         string requesterCertPem)
     {
+        if (string.IsNullOrWhiteSpace(req.Version) || !string.Equals(req.Version.Trim(), "2.0", StringComparison.Ordinal))
+            throw new PacketValidationException("E-VERSION", 400, $"Versión de protocolo '{req.Version}' no soportada (se requiere '2.0').");
+
         using var requesterCert = V2CertificateService.LoadCertificateFromPemOrBase64(requesterCertPem);
         string algCode = req.AlgorithmCode.Trim().ToUpperInvariant();
         string packetId = string.IsNullOrWhiteSpace(req.PacketId)
@@ -991,28 +983,35 @@ public sealed class V2ApiHostService : IAsyncDisposable
         }
 
         string? secretKeyInput = null;
+        string? storedKeyFallback = null;
+
+        try
+        {
+            string? lookupId = !string.IsNullOrWhiteSpace(req.KeyId) ? req.KeyId.Trim() : origPackageKeyRef?.KeyId;
+            using var db = new AppDbContext();
+            var stored = db.RegistrosCifrados.FirstOrDefault(r =>
+                (!string.IsNullOrWhiteSpace(lookupId) && (r.PacketId == lookupId || r.LinkDescifradoRemoto == lookupId)) ||
+                r.PacketId == packetId);
+            if (stored != null && !string.IsNullOrWhiteSpace(stored.LlaveSecretaBase64))
+            {
+                storedKeyFallback = SymmetricKeyHelper.UnprotectSecretFromStorage(stored.LlaveSecretaBase64);
+            }
+        }
+        catch { }
+
         if (req.Secrets != null)
         {
             var secretsDict = V2EnvelopeService.OpenSecretsDictionary(req.Secrets, requestId, packetId);
             if (secretsDict.Count == 1 && secretsDict.TryGetValue("key", out var kVal))
-                secretKeyInput = kVal;
+                secretKeyInput = SymmetricKeyHelper.UnprotectSecretFromStorage(kVal);
             else if (secretsDict.Count > 1)
                 secretKeyInput = JsonSerializer.Serialize(secretsDict);
             else if (secretsDict.Values.FirstOrDefault() is { } firstVal)
-                secretKeyInput = firstVal;
+                secretKeyInput = SymmetricKeyHelper.UnprotectSecretFromStorage(firstVal);
         }
-        else if (!string.IsNullOrWhiteSpace(req.KeyId))
+        else if (!string.IsNullOrWhiteSpace(storedKeyFallback))
         {
-            string lookupId = req.KeyId;
-            using var db = new AppDbContext();
-            var stored = db.RegistrosCifrados.FirstOrDefault(r =>
-                r.PacketId == lookupId ||
-                r.LinkDescifradoRemoto == lookupId ||
-                r.PacketId == packetId);
-            if (stored != null && !string.IsNullOrWhiteSpace(stored.LlaveSecretaBase64))
-            {
-                secretKeyInput = stored.LlaveSecretaBase64;
-            }
+            secretKeyInput = storedKeyFallback;
         }
 
         bool secretOptionalForAlgorithm = algCode is "HASHSHA" or "LSBSTEGO" or "DIGITALSIG";
@@ -1022,14 +1021,13 @@ public sealed class V2ApiHostService : IAsyncDisposable
             {
                 secretKeyInput = string.Empty;
             }
+            else if (!string.IsNullOrWhiteSpace(storedKeyFallback))
+            {
+                secretKeyInput = storedKeyFallback;
+            }
             else
             {
-                using var db = new AppDbContext();
-                var stored = db.RegistrosCifrados.FirstOrDefault(r => r.PacketId == packetId);
-                if (stored != null && !string.IsNullOrWhiteSpace(stored.LlaveSecretaBase64))
-                    secretKeyInput = stored.LlaveSecretaBase64;
-                else
-                    throw new PacketValidationException("E-ENV-DECRYPT", 401, "No se proporcionó sobre 'secrets' CC-ENV-1 ni se encontró keyId local.");
+                throw new PacketValidationException("E-ENV-DECRYPT", 401, "No se proporcionó sobre 'secrets' CC-ENV-1 ni se encontró keyId local.");
             }
         }
 
@@ -1048,12 +1046,25 @@ public sealed class V2ApiHostService : IAsyncDisposable
             }
 
             var strategy = CryptoCatalog.GetStrategy(algCode);
-            var ctx = new DecryptionContext(
+            var ctx = new CryptoExecutionContext(
                 PacketId: packetId,
                 RequestId: requestId,
                 OriginalFileName: origFileName,
-                OriginalExtension: origExtension);
-            var dec = strategy.Decrypt(cipherBytes, secretKeyInput, JsonSerializer.Serialize(pubParams), ctx);
+                OriginalExtension: origExtension,
+                KeyId: !string.IsNullOrWhiteSpace(req.KeyId) ? req.KeyId : origPackageKeyRef?.KeyId);
+            string serializedPubParams = JsonSerializer.Serialize(pubParams);
+
+            CryptoOperationResult dec;
+            try
+            {
+                dec = strategy.Decrypt(cipherBytes, secretKeyInput, serializedPubParams, ctx);
+            }
+            catch when (!string.IsNullOrWhiteSpace(storedKeyFallback) &&
+                        !string.Equals(storedKeyFallback, secretKeyInput, StringComparison.Ordinal))
+            {
+                dec = strategy.Decrypt(cipherBytes, storedKeyFallback, serializedPubParams, ctx);
+            }
+
             plainBytes = dec.OutputBytes;
             verificationValid = dec.Success;
             if (!string.IsNullOrWhiteSpace(dec.Summary))

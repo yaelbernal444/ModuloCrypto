@@ -334,24 +334,31 @@ public sealed class HashShaStrategy : ICryptoStrategy
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
-        byte[] sha256 = SHA256.HashData(plainBytes);
-        byte[] sha512 = SHA512.HashData(plainBytes);
+        string hashAlg = "SHA-256";
+        if (!string.IsNullOrWhiteSpace(optionalPassphrase) &&
+            optionalPassphrase.Contains("512", StringComparison.OrdinalIgnoreCase))
+        {
+            hashAlg = "SHA-512";
+        }
 
-        string report = $"SHA-256: {Convert.ToHexString(sha256)}\r\nSHA-512: {Convert.ToHexString(sha512)}";
-        byte[] reportBytes = Encoding.UTF8.GetBytes(report);
+        byte[] digest = hashAlg == "SHA-512"
+            ? SHA512.HashData(plainBytes)
+            : SHA256.HashData(plainBytes);
+        string digestHex = Convert.ToHexString(digest).ToLowerInvariant();
+
+        var pubDict = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["hashAlgorithm"] = hashAlg,
+            ["digestHex"] = digestHex
+        };
 
         return new CryptoOperationResult
         {
             AlgorithmCode = Info.Code,
-            OutputBytes = reportBytes,
-            SecretKeyBase64 = Convert.ToBase64String(sha256),
-            PublicParametersJson = JsonSerializer.Serialize(new
-            {
-                sha256 = Convert.ToHexString(sha256),
-                sha512 = Convert.ToHexString(sha512),
-                inputLength = plainBytes.Length
-            }),
-            Summary = $"Resumen dual SHA-256 / SHA-512 calculado ({plainBytes.Length} bytes)."
+            OutputBytes = plainBytes.ToArray(),
+            SecretKeyBase64 = Convert.ToBase64String(digest),
+            PublicParametersJson = JsonSerializer.Serialize(pubDict),
+            Summary = $"Resumen {hashAlg} calculado ({digestHex[..16]}..., {plainBytes.Length} bytes)."
         };
     }
 
@@ -460,50 +467,49 @@ public sealed class HmacSha256Strategy : ICryptoStrategy
 
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
+        string cleaned = SymmetricKeyHelper.SanitizeSecretInput(optionalPassphrase);
         byte[] key;
-        if (string.IsNullOrWhiteSpace(optionalPassphrase))
+        if (string.IsNullOrWhiteSpace(cleaned))
         {
             key = RandomNumberGenerator.GetBytes(32);
         }
-        else if (KeyInputParser.TryDecodeBase64Strict(optionalPassphrase.Trim(), out byte[] rawB64) && rawB64.Length >= 32)
+        else if (KeyInputParser.TryDecodeBase64Strict(cleaned, out byte[] rawB64) && rawB64.Length >= 32)
         {
             key = rawB64;
         }
         else
         {
-            key = SHA256.HashData(Encoding.UTF8.GetBytes(optionalPassphrase));
+            key = SHA256.HashData(Encoding.UTF8.GetBytes(cleaned));
         }
 
         using var hmac = new HMACSHA256(key);
         byte[] mac = hmac.ComputeHash(plainBytes);
+        string macHexLower = Convert.ToHexString(mac).ToLowerInvariant();
 
-        // Sobre local: [32 bytes MAC][payload]
-        byte[] envelope = new byte[mac.Length + plainBytes.Length];
-        Buffer.BlockCopy(mac, 0, envelope, 0, mac.Length);
-        Buffer.BlockCopy(plainBytes, 0, envelope, mac.Length, plainBytes.Length);
+        var pubDict = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["macAlgorithm"] = "HMAC-SHA256",
+            ["macHex"] = macHexLower
+        };
 
         return new CryptoOperationResult
         {
             AlgorithmCode = Info.Code,
-            OutputBytes = envelope,
+            OutputBytes = plainBytes.ToArray(),
             SecretKeyBase64 = Convert.ToBase64String(key),
-            PublicParametersJson = JsonSerializer.Serialize(new
-            {
-                macTagHex = Convert.ToHexString(mac),
-                macBits = 256,
-                layout = "MAC32_PAYLOAD"
-            }),
-            Summary = $"HMAC-SHA256 autenticado (MAC={Convert.ToHexString(mac)[..16]}...)."
+            PublicParametersJson = JsonSerializer.Serialize(pubDict),
+            Summary = $"HMAC-SHA256 autenticado (macHex={macHexLower[..16]}..., {plainBytes.Length} bytes)."
         };
     }
 
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
     {
-        var candidateKeys = KeyInputParser.BuildKeyCandidates(secretKeyBase64);
+        string cleanedSecret = SymmetricKeyHelper.SanitizeSecretInput(secretKeyBase64);
+        var candidateKeys = KeyInputParser.BuildKeyCandidates(cleanedSecret);
         if (candidateKeys.Count == 0)
             throw new CryptographicException("Llave secreta HMAC vacía o con formato inválido.");
 
-        byte[] derivedUtf8Sha256 = SHA256.HashData(Encoding.UTF8.GetBytes(secretKeyBase64.Trim()));
+        byte[] derivedUtf8Sha256 = SHA256.HashData(Encoding.UTF8.GetBytes(cleanedSecret));
         if (!candidateKeys.Any(k => k.AsSpan().SequenceEqual(derivedUtf8Sha256)))
             candidateKeys.Add(derivedUtf8Sha256);
 
@@ -515,7 +521,7 @@ public sealed class HmacSha256Strategy : ICryptoStrategy
             try
             {
                 using var doc = JsonDocument.Parse(publicParametersJson);
-                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string mh, "macHex") && !string.IsNullOrWhiteSpace(mh))
+                if (KeyInputParser.TryGetJsonString(doc.RootElement, out string mh, "macHex", "macTagHex", "mac") && !string.IsNullOrWhiteSpace(mh))
                     macHex = mh.Trim();
                 if (KeyInputParser.TryGetJsonString(doc.RootElement, out string l, "layout") && !string.IsNullOrWhiteSpace(l))
                     layout = l.Trim();
@@ -704,7 +710,7 @@ public sealed class DftSpectralStrategy : ICryptoStrategy
     public CryptoOperationResult Encrypt(byte[] plainBytes, string? optionalPassphrase = null)
     {
         const int blockSize = 16;
-        byte[] phaseSeed = RandomNumberGenerator.GetBytes(blockSize);
+        byte[] phaseSeed = SymmetricKeyHelper.ResolveStrictEmissionKey(optionalPassphrase, defaultRequiredBytes: blockSize);
 
         int blocks = Math.Max(1, (plainBytes.Length + blockSize - 1) / blockSize);
         // Guardamos [4 bytes longitud original] + [blocks * blockSize * 2 doubles (Real, Imag)]
@@ -761,7 +767,11 @@ public sealed class DftSpectralStrategy : ICryptoStrategy
     public CryptoOperationResult Decrypt(byte[] cipherBytes, string secretKeyBase64, string publicParametersJson)
     {
         const int blockSize = 16;
-        byte[] phaseSeed = KeyInputParser.ResolveFixedLengthKey(secretKeyBase64, blockSize, "DFTSPECTRAL");
+        string cleaned = SymmetricKeyHelper.SanitizeSecretInput(secretKeyBase64);
+        if (string.IsNullOrWhiteSpace(cleaned))
+            throw new CryptographicException("[DFTSPECTRAL] No se proporcionó llave o semilla secreta.");
+
+        byte[] phaseSeed = SymmetricKeyHelper.ResolveStrictEmissionKey(cleaned, defaultRequiredBytes: blockSize);
 
         if (cipherBytes.Length < 4)
             throw new CryptographicException("Datos cifrados DFTSPECTRAL incompletos.");
